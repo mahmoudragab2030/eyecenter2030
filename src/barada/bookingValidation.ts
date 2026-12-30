@@ -1,14 +1,14 @@
 import { cairoTodayStr, isDayFull, weekdayOf } from './dateUtils';
 import {
+  createDefaultWeeklySchedule,
   getLocationShiftsForDate,
   isSlotInLocationShifts,
+  normalizeWeeklySchedule,
   parseFlexibleTimeToMinutes,
   type ClinicLocation,
+  type WeeklySchedule,
 } from './clinicLocations';
-import {
-  resolveDoctorBranchShiftsForDate,
-  type DoctorBranchAssignment,
-} from './branchService';
+import { type DoctorBranchAssignment } from './branchService';
 
 export type BookingSourceType = 'website' | 'staff' | 'admin';
 
@@ -34,9 +34,26 @@ export interface ValidationBooking {
   status: string;
 }
 
+export interface ValidationScheduleException {
+  locationId?: string | null;
+  exceptionDate: string;
+  isClosed: boolean;
+  shifts: Array<{ start: string; end: string }>;
+  reason?: string;
+  isActive: boolean;
+}
+
 export interface ValidationService {
   title: string;
   price: number;
+  isActive?: boolean;
+  isPubliclyBookable?: boolean;
+  isStaffBookable?: boolean;
+  availableFrom?: string | null;
+  availableUntil?: string | null;
+  useCustomSchedule?: boolean;
+  weeklySchedule?: WeeklySchedule | null;
+  unavailableMessage?: string | null;
 }
 
 export interface BookingRuleValidationInput {
@@ -48,6 +65,9 @@ export interface BookingRuleValidationInput {
   center: string;
   doctor: ValidationDoctor | null | undefined;
   service: string;
+  serviceConfig?: ValidationService | null;
+  bookingChannel?: 'public' | 'staff';
+  scheduleExceptions?: ValidationScheduleException[];
   date: string;
   time: string;
   bookingType: 'cash' | 'contract';
@@ -136,6 +156,67 @@ export const parseWorkingHoursText = (
   } catch {
     return null;
   }
+};
+
+const CLOSED_HOURS_REGEX = /^(مغلق|إجازة|اجازة|عطلة|closed|off|holiday|-)$/i;
+
+export const isClosedWorkingHoursText = (text: string): boolean =>
+  CLOSED_HOURS_REGEX.test((text || '').trim());
+
+const minutesToHhmm = (minutes: number): string => {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+};
+
+export const workingHoursToWeeklySchedule = (
+  workingHours: { weekdays: string; friday: string },
+  existing?: WeeklySchedule,
+): { schedule: WeeklySchedule; updated: boolean } => {
+  const base: WeeklySchedule = existing
+    ? normalizeWeeklySchedule(existing)
+    : createDefaultWeeklySchedule();
+  let updated = false;
+
+  const weekdayText = (workingHours.weekdays || '').trim();
+  if (isClosedWorkingHoursText(weekdayText)) {
+    for (const k of ['6', '0', '1', '2', '3', '4'] as const) {
+      base[k] = { enabled: false, shifts: [] };
+    }
+    updated = true;
+  } else {
+    const parsedWeekdays = parseWorkingHoursText(weekdayText);
+    if (parsedWeekdays && parsedWeekdays.end > parsedWeekdays.start) {
+      const shift = {
+        start: minutesToHhmm(parsedWeekdays.start),
+        end: minutesToHhmm(parsedWeekdays.end),
+      };
+      for (const k of ['6', '0', '1', '2', '3', '4'] as const) {
+        base[k] = { enabled: true, shifts: [{ ...shift }] };
+      }
+      updated = true;
+    }
+  }
+
+  const fridayText = (workingHours.friday || '').trim();
+  if (isClosedWorkingHoursText(fridayText)) {
+    base['5'] = { enabled: false, shifts: [] };
+    updated = true;
+  } else {
+    const parsedFriday = parseWorkingHoursText(fridayText);
+    if (parsedFriday && parsedFriday.end > parsedFriday.start) {
+      base['5'] = {
+        enabled: true,
+        shifts: [{
+          start: minutesToHhmm(parsedFriday.start),
+          end: minutesToHhmm(parsedFriday.end),
+        }],
+      };
+      updated = true;
+    }
+  }
+
+  return { schedule: base, updated };
 };
 
 export const isFollowUpService = (serviceName: string): { isFollowUp: boolean; kind: 'exam' | 'surgery' | null } => {
@@ -246,23 +327,15 @@ export function validateBookingRules(input: BookingRuleValidationInput): Booking
       return {
         ok: false,
         code: 'LOCATION_INACTIVE',
-        message: 'عذراً، هذا المكان معطل حالياً ولا يستقبل حجوزات جديدة.',
+        message: 'عذراً، المركز غير متاح حالياً لاستقبال حجوزات جديدة.',
         overridable: false,
       };
     }
-  } else if (hasLocationsConfigured) {
-    if (activeLocCount === 0) {
-      return {
-        ok: false,
-        code: 'LOCATION_INACTIVE',
-        message: 'عذراً، جميع أماكن تقديم الخدمة معطلة حالياً ولا تتوفر مواعيد للحجز.',
-        overridable: false,
-      };
-    }
+  } else if (hasLocationsConfigured && activeLocCount === 0) {
     return {
       ok: false,
-      code: 'LOCATION_REQUIRED',
-      message: 'يرجى اختيار مكان تقديم الخدمة أولاً.',
+      code: 'LOCATION_INACTIVE',
+      message: 'عذراً، المركز غير متاح حالياً لاستقبال حجوزات جديدة.',
       overridable: false,
     };
   }
@@ -277,7 +350,32 @@ export function validateBookingRules(input: BookingRuleValidationInput): Booking
     };
   }
 
-  if (input.location) {
+  // Exceptional clinic date override (takes priority over regular weekly schedule)
+  const activeException = (input.scheduleExceptions || []).find(
+    (e) =>
+      e.isActive &&
+      e.exceptionDate === input.date &&
+      (!e.locationId || !input.location?.id || e.locationId === input.location.id),
+  );
+
+  if (activeException) {
+    if (activeException.isClosed) {
+      return {
+        ok: false,
+        code: 'CLINIC_EXCEPTION_CLOSED',
+        message: activeException.reason?.trim() || 'المركز مغلق في هذا اليوم بشكل استثنائي.',
+        overridable: true,
+      };
+    }
+    if (!isSlotInLocationShifts(input.time, activeException.shifts || [])) {
+      return {
+        ok: false,
+        code: 'OUTSIDE_EXCEPTION_HOURS',
+        message: 'الوقت المختار خارج ساعات العمل الاستثنائية المحددة لهذا اليوم.',
+        overridable: true,
+      };
+    }
+  } else if (input.location) {
     const locationShifts = getLocationShiftsForDate(input.location, input.date);
     if (locationShifts.length === 0) {
       return {
@@ -297,67 +395,83 @@ export function validateBookingRules(input: BookingRuleValidationInput): Booking
     }
   }
 
-  if (input.location && input.doctorBranchEnforced) {
-    if (!input.doctorBranchAssignment) {
+  // Service availability & custom weekly schedule validation
+  if (input.serviceConfig) {
+    const svc = input.serviceConfig;
+    const channel = input.bookingChannel || (input.allowSameDay ? 'staff' : 'public');
+    const customMsg = (svc.unavailableMessage || '').trim();
+    if (svc.isActive === false) {
       return {
         ok: false,
-        code: 'DOCTOR_NOT_ASSIGNED_TO_BRANCH',
-        message: `عذراً، الطبيب المختار غير معيّن للعمل في فرع (${input.location.name}).`,
-        overridable: false,
+        code: 'SERVICE_DISABLED',
+        message: customMsg || 'هذه الخدمة متوقفة مؤقتاً ولا تستقبل حجوزات جديدة.',
+        overridable: true,
       };
     }
-    if (input.doctorBranchAssignment.isActive === false) {
+    if (channel === 'public' && svc.isPubliclyBookable === false) {
       return {
         ok: false,
-        code: 'DOCTOR_INACTIVE_AT_BRANCH',
-        message: `عذراً، الطبيب المختار غير متاح حالياً للحجز في فرع (${input.location.name}).`,
-        overridable: false,
+        code: 'SERVICE_NOT_PUBLIC',
+        message: customMsg || 'هذه الخدمة غير متاحة للحجز الإلكتروني حالياً.',
+        overridable: true,
       };
+    }
+    if (channel === 'staff' && svc.isStaffBookable === false) {
+      return {
+        ok: false,
+        code: 'SERVICE_NOT_STAFF_BOOKABLE',
+        message: customMsg || 'هذه الخدمة غير متاحة للحجز عبر الموظفين حالياً.',
+        overridable: true,
+      };
+    }
+    if (svc.availableFrom && input.date < svc.availableFrom) {
+      return {
+        ok: false,
+        code: 'SERVICE_OUT_OF_DATE_RANGE',
+        message: customMsg || `تبدأ إتاحة هذه الخدمة اعتباراً من ${svc.availableFrom}.`,
+        overridable: true,
+      };
+    }
+    if (svc.availableUntil && input.date > svc.availableUntil) {
+      return {
+        ok: false,
+        code: 'SERVICE_OUT_OF_DATE_RANGE',
+        message: customMsg || `انتهت فترة إتاحة هذه الخدمة في ${svc.availableUntil}.`,
+        overridable: true,
+      };
+    }
+    if (svc.useCustomSchedule && svc.weeklySchedule) {
+      const normalizedSvcSchedule = normalizeWeeklySchedule(svc.weeklySchedule);
+      const dowKey = String(weekdayOf(input.date)) as keyof WeeklySchedule;
+      const dayCfg = normalizedSvcSchedule[dowKey];
+      if (!dayCfg || !dayCfg.enabled || !dayCfg.shifts?.length) {
+        return {
+          ok: false,
+          code: 'SERVICE_CLOSED_DAY',
+          message: 'هذه الخدمة غير متاحة في اليوم المختار حسب جدول مواعيدها.',
+          overridable: true,
+        };
+      }
+      if (!isSlotInLocationShifts(input.time, dayCfg.shifts)) {
+        return {
+          ok: false,
+          code: 'SERVICE_OUTSIDE_HOURS',
+          message: 'الوقت المختار خارج ساعات إتاحة هذه الخدمة في هذا اليوم.',
+          overridable: true,
+        };
+      }
     }
   }
 
-  const effectiveDoctorDates =
-    input.doctorBranchAssignment?.availableDates && input.doctorBranchAssignment.availableDates.length > 0
-      ? input.doctorBranchAssignment.availableDates
-      : input.doctor.availableDates || [];
+  const effectiveDoctorDates = input.doctor.availableDates || [];
 
   if (!effectiveDoctorDates.includes(input.date)) {
     return {
       ok: false,
       code: 'DOCTOR_UNAVAILABLE_DATE',
-      message: input.location
-        ? `الطبيب المختار لا يعمل في فرع (${input.location.name}) في هذا التاريخ.`
-        : 'التاريخ المختار ليس ضمن أيام عمل الطبيب المحددة في النظام.',
+      message: 'التاريخ المختار ليس ضمن أيام عمل الطبيب المحددة في النظام.',
       overridable: true,
     };
-  }
-
-  if (
-    input.location &&
-    input.doctorBranchAssignment?.weeklySchedule &&
-    Object.keys(input.doctorBranchAssignment.weeklySchedule).length > 0
-  ) {
-    const docBranchShifts = resolveDoctorBranchShiftsForDate(
-      input.location,
-      input.doctorBranchAssignment,
-      input.date,
-    );
-    if (docBranchShifts.length === 0) {
-      return {
-        ok: false,
-        code: 'DOCTOR_UNAVAILABLE_AT_BRANCH_DATE',
-        message: `عذراً، الطبيب المختار لا يعمل في فرع (${input.location.name}) في هذا اليوم.`,
-        overridable: true,
-      };
-    }
-    if (!isSlotInLocationShifts(input.time, docBranchShifts)) {
-      return {
-        ok: false,
-        code: 'DOCTOR_OUTSIDE_BRANCH_HOURS',
-        message: `الوقت المختار خارج ساعات عمل الطبيب في فرع (${input.location.name}).`,
-        overridable: true,
-      };
-    }
   }
   if (
     input.serverDayFull ||
@@ -374,6 +488,14 @@ export function validateBookingRules(input: BookingRuleValidationInput): Booking
   if (!input.location) {
     const friday = weekdayOf(input.date) === 5;
     const hoursText = friday ? input.workingHours.friday : input.workingHours.weekdays;
+    if (isClosedWorkingHoursText(hoursText)) {
+      return {
+        ok: false,
+        code: 'LOCATION_CLOSED_DAY',
+        message: 'المركز مغلق في هذا اليوم حسب مواعيد العمل المحددة في الإعدادات.',
+        overridable: true,
+      };
+    }
     const parsed = parseWorkingHoursText(hoursText);
     if (parsed) {
       const selectedMinutes = timeSlotTo24hMinutes(input.time);

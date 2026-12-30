@@ -62,8 +62,38 @@ export type QueueEventType =
   | 'status_change'
   | 'stage_change'
   | 'called_next'
+  | 'recalled'
+  | 'skipped'
+  | 'priority_change'
+  | 'stage_status_change'
   | 'correction'
   | 'note';
+
+export const QUEUE_STAGE_STATUSES = [
+  'pending',
+  'in_progress',
+  'completed',
+  'skipped',
+  'paused',
+] as const;
+
+export type QueueStageStatus = (typeof QUEUE_STAGE_STATUSES)[number];
+
+export const QUEUE_STAGE_STATUS_LABELS: Record<QueueStageStatus, string> = {
+  pending: 'منتظرة',
+  in_progress: 'جارية',
+  completed: 'مكتملة',
+  skipped: 'متخطاة',
+  paused: 'متوقفة',
+};
+
+export const QUEUE_STAGE_STATUS_BADGES: Record<QueueStageStatus, string> = {
+  pending: 'bg-slate-50 text-slate-600 border-slate-200',
+  in_progress: 'bg-sky-50 text-sky-800 border-sky-200',
+  completed: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  skipped: 'bg-amber-50 text-amber-800 border-amber-200',
+  paused: 'bg-rose-50 text-rose-700 border-rose-200',
+};
 
 export const QUEUE_PRIORITY_LEVELS = [
   'normal',
@@ -114,9 +144,23 @@ export interface QueueSettingsRecord {
   id: number;
   autoSyncTodayBookings: boolean;
   delayThresholdMinutes: number;
+  delayWarningMinutes?: number;
   enableOperationalStages: boolean;
   defaultQueueSort: QueueSortMode;
   requireCancelReason: boolean;
+  priorityOrderEnabled?: boolean;
+  displayEnabled?: boolean;
+  displayWelcomeMessage?: string;
+  displayRefreshSeconds?: number;
+  displayPageSize?: number;
+  displayPageIntervalSeconds?: number;
+  displayShowDoctor?: boolean;
+  displayShowRoom?: boolean;
+  displayShowStage?: boolean;
+  displayAudioEnabled?: boolean;
+  displayVoiceAnnouncement?: boolean;
+  displayFullscreenHint?: boolean;
+  doctorRooms?: Record<string, string>;
   updatedByStaffId?: string;
   updatedByStaffName?: string;
   updatedAt?: string;
@@ -138,18 +182,34 @@ export interface QueueEntryRecord {
   patientAge?: number;
   doctorId?: string;
   doctorName: string;
+  roomLabel?: string;
   serviceName?: string;
   appointmentDate: string;
   appointmentTime?: string;
   bookingStatusSnapshot: string;
   primaryStatus: QueuePrimaryStatus;
   currentStage: QueueJourneyStage;
+  stageStatus?: QueueStageStatus;
+  stageStatusReason?: string;
+  stageStartedAt?: string;
   priorityLevel?: QueuePriorityLevel;
   priorityReason?: string;
   isCalled: boolean;
   calledAt?: string;
   calledByStaffId?: string;
   calledByName?: string;
+  callCount?: number;
+  lastRecalledAt?: string;
+  skippedAt?: string;
+  skippedByStaffId?: string;
+  skippedByName?: string;
+  skipReason?: string;
+  skipCount?: number;
+  examStartedAt?: string;
+  /** Staff-only internal clinical preparation timer metadata. NEVER exposed to /queue-display. */
+  dilationStartedAt?: string;
+  dilationDurationMinutes?: number;
+  clinicalPrepNote?: string;
   arrivedAt?: string;
   arrivedByStaffId?: string;
   arrivedByName?: string;
@@ -181,6 +241,9 @@ export interface QueueJourneyEventRecord {
   toPrimaryStatus: string;
   fromStage?: string;
   toStage: string;
+  stageStatus?: QueueStageStatus;
+  oldValue?: string;
+  newValue?: string;
   actorStaffId?: string;
   actorStaffName: string;
   notes?: string;
@@ -217,8 +280,23 @@ export interface QueueDoctorStatsRow {
   noShowCount: number;
   cancelledCount: number;
   currentlyWaitingCount: number;
+  delayedCount?: number;
   averageWaitingMinutes: number | null;
   averageVisitDurationMinutes: number | null;
+  averageExamDurationMinutes?: number | null;
+}
+
+export interface QueueStageStatsRow {
+  stage: string;
+  currentCount: number;
+  transitionCount: number;
+  averageDurationMinutes: number | null;
+}
+
+export interface QueuePeakHourRow {
+  hour: number;
+  label: string;
+  count: number;
 }
 
 export interface QueueStatisticsSummary {
@@ -234,7 +312,69 @@ export interface QueueStatisticsSummary {
   waitingSampleCount: number;
   averageVisitDurationMinutes: number | null;
   visitDurationSampleCount: number;
+  averageExamDurationMinutes?: number | null;
+  examDurationSampleCount?: number;
   byDoctor: QueueDoctorStatsRow[];
+  byStage?: QueueStageStatsRow[];
+  peakHours?: QueuePeakHourRow[];
+}
+
+export interface QueuePeriodMetricDelta {
+  label: string;
+  current: number | null;
+  previous: number | null;
+  delta: number | null;
+  unit?: string;
+}
+
+export interface QueuePeriodComparison {
+  currentLabel: string;
+  previousLabel: string;
+  metrics: QueuePeriodMetricDelta[];
+}
+
+/** Strict non-PII payload returned by public.get_public_queue_display RPC */
+export interface PublicQueueDisplayItem {
+  queueNumber: number;
+  calledAt?: string;
+  callCount?: number;
+  doctorName?: string;
+  roomLabel?: string;
+  publicStage?: string;
+  isPriority?: boolean;
+}
+
+export interface PublicQueueDisplaySettings {
+  welcomeMessage: string;
+  refreshSeconds: number;
+  pageSize: number;
+  pageIntervalSeconds: number;
+  showDoctor: boolean;
+  showRoom: boolean;
+  showStage: boolean;
+  audioEnabled: boolean;
+  voiceAnnouncement: boolean;
+  fullscreenHint: boolean;
+}
+
+export interface PublicQueueDisplayPayload {
+  displayEnabled: boolean;
+  queueDate: string;
+  serverTime: string;
+  settings: PublicQueueDisplaySettings;
+  stats: {
+    waitingCount: number;
+    inProgressCount: number;
+    completedCount: number;
+    totalActiveCount: number;
+  };
+  pagination: {
+    totalUpcoming: number;
+    limit: number;
+    offset: number;
+  };
+  currentCalled: PublicQueueDisplayItem[];
+  upcoming: PublicQueueDisplayItem[];
 }
 
 export const PRIMARY_STATUS_BADGES: Record<QueuePrimaryStatus, string> = {

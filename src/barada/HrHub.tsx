@@ -376,41 +376,7 @@ export const HrHub: React.FC<HrHubProps> = ({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  const bundle = useMemo<HrBundle>(() => {
-    const isSpecific = Boolean(selectedBranchId && selectedBranchId !== 'all');
-    if (!isSpecific) return rawBundle;
-    const employees = rawBundle.employees.filter((e) => e.branchId === selectedBranchId);
-    const empIds = new Set(employees.map((e) => e.id));
-    const biometricDevices = rawBundle.biometricDevices.filter((d) => d.branchId === selectedBranchId);
-    const deviceIds = new Set(biometricDevices.map((d) => d.id));
-    const payrolls = rawBundle.payrolls.filter((p) => p.branchId === selectedBranchId);
-    const payrollIds = new Set(payrolls.map((p) => p.id));
-    return {
-      ...rawBundle,
-      holidays: rawBundle.holidays.filter((h) => h.branchId === selectedBranchId),
-      employees,
-      salaryStructures: rawBundle.salaryStructures.filter((s) => empIds.has(s.employeeId)),
-      attendance: rawBundle.attendance.filter(
-        (a) => a.branchId === selectedBranchId || (!a.branchId && empIds.has(a.employeeId)),
-      ),
-      biometricDevices,
-      biometricTransactions: rawBundle.biometricTransactions.filter(
-        (t) =>
-          (t.deviceId && deviceIds.has(t.deviceId)) ||
-          (t.employeeId && empIds.has(t.employeeId)),
-      ),
-      advances: rawBundle.advances.filter((a) => empIds.has(a.employeeId)),
-      advanceInstallments: rawBundle.advanceInstallments.filter((i) =>
-        rawBundle.advances.some((a) => a.id === i.advanceId && empIds.has(a.employeeId)),
-      ),
-      deductions: rawBundle.deductions.filter((d) => empIds.has(d.employeeId)),
-      bonuses: rawBundle.bonuses.filter((b) => empIds.has(b.employeeId)),
-      payrolls,
-      payrollItems: rawBundle.payrollItems.filter(
-        (i) => empIds.has(i.employeeId) || payrollIds.has(i.payrollId),
-      ),
-    };
-  }, [rawBundle, selectedBranchId]);
+  const bundle = rawBundle;
 
   const loadAll = useCallback(
     async (withSpin = false) => {
@@ -583,13 +549,13 @@ export const HrHub: React.FC<HrHubProps> = ({
 
   const handleSaveEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (locations.length > 0 && !empForm.branchId) {
-      toast.error('يرجى تحديد الفرع / مقر العمل للموظف');
-      return;
-    }
     setBusy(true);
     try {
-      const saved = await saveHrEmployee(empForm, bundle.employees, actor, canFinancials);
+      const defaultLoc = locations.find((l) => l.isMain) || locations[0];
+      const normalizedEmpForm = empForm.branchId
+        ? empForm
+        : { ...empForm, branchId: defaultLoc?.id || '', branchName: defaultLoc?.name || '' };
+      const saved = await saveHrEmployee(normalizedEmpForm, bundle.employees, actor, canFinancials);
       toast.success(empForm.id ? 'تم تحديث بيانات الموظف' : `تم إضافة الموظف (${saved.employeeCode})`);
       setIsEmpFormOpen(false);
       await loadAll();
@@ -801,10 +767,7 @@ export const HrHub: React.FC<HrHubProps> = ({
     if (!deviceForm.deviceCode.trim() || !deviceForm.deviceName.trim()) {
       return toast.error('كود الجهاز واسم الجهاز مطلوبان');
     }
-    if (locations.length > 0 && !deviceForm.branchId) {
-      return toast.error('يرجى تحديد الفرع لجهاز البصمة');
-    }
-    const loc = locations.find((l) => l.id === deviceForm.branchId);
+    const loc = locations.find((l) => l.id === deviceForm.branchId) || locations.find((l) => l.isMain) || locations[0];
     setBusy(true);
     try {
       await addHrBiometricDevice({
@@ -1517,7 +1480,7 @@ export const HrHub: React.FC<HrHubProps> = ({
   };
 
   const handleGeneratePayrollDraft = async () => {
-    const loc = locations.find((l) => l.id === payrollBranchInput);
+    const loc = locations.find((l) => l.isMain) || locations[0];
     setBusy(true);
     try {
       const created = await generatePayrollDraft({
@@ -1969,14 +1932,6 @@ export const HrHub: React.FC<HrHubProps> = ({
                   className={`${inputClass} pr-9`}
                 />
               </div>
-              <select value={empBranchFilter} onChange={(e) => setEmpBranchFilter(e.target.value)} className={inputClass}>
-                <option value="">كل الفروع</option>
-                {locations.map((loc) => (
-                  <option key={loc.id} value={loc.id}>
-                    {loc.name}
-                  </option>
-                ))}
-              </select>
               <select value={empDeptFilter} onChange={(e) => setEmpDeptFilter(e.target.value)} className={inputClass}>
                 <option value="">كل الأقسام</option>
                 {departmentsList.map((d) => (
@@ -2293,27 +2248,6 @@ export const HrHub: React.FC<HrHubProps> = ({
                           placeholder="الاستقبال / التمريض / الحسابات..."
                           required
                         />
-                      </div>
-                      <div>
-                        <label className="text-xs font-bold text-[#718394] block mb-1">
-                          {locations.length > 0 ? 'الفرع / مقر العمل *' : 'الفرع / مقر العمل'}
-                        </label>
-                        <select
-                          value={empForm.branchId || ''}
-                          onChange={(e) => {
-                            const loc = locations.find((l) => l.id === e.target.value);
-                            setEmpForm({ ...empForm, branchId: loc?.id || '', branchName: loc?.name || '' });
-                          }}
-                          className={inputClass}
-                          required={locations.length > 0}
-                        >
-                          <option value="">-- اختر الفرع --</option>
-                          {locations.map((loc) => (
-                            <option key={loc.id} value={loc.id}>
-                              {loc.name}
-                            </option>
-                          ))}
-                        </select>
                       </div>
                       <div>
                         <label className="text-xs font-bold text-[#718394] block mb-1">المدير المباشر</label>
@@ -2804,15 +2738,6 @@ export const HrHub: React.FC<HrHubProps> = ({
                 <input type="date" value={attDateFilter} onChange={(e) => setAttDateFilter(e.target.value)} className={inputClass} />
               </div>
               <div>
-                <label className="text-[11px] font-bold text-[#718394] block mb-1">الفرع</label>
-                <select value={attBranchFilter} onChange={(e) => setAttBranchFilter(e.target.value)} className={inputClass}>
-                  <option value="">كل الفروع</option>
-                  {locations.map((l) => (
-                    <option key={l.id} value={l.id}>{l.name}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
                 <label className="text-[11px] font-bold text-[#718394] block mb-1">الموظف</label>
                 <select value={attEmployeeFilter} onChange={(e) => setAttEmployeeFilter(e.target.value)} className={inputClass}>
                   <option value="">كل الموظفين</option>
@@ -3105,13 +3030,6 @@ export const HrHub: React.FC<HrHubProps> = ({
               <input type="month" value={monthlyMonth} onChange={(e) => setMonthlyMonth(e.target.value)} className={inputClass} />
             </div>
             <div>
-              <label className="text-xs font-bold text-[#718394] block mb-1">الفرع</label>
-              <select value={monthlyBranch} onChange={(e) => setMonthlyBranch(e.target.value)} className={inputClass}>
-                <option value="">كل الفروع</option>
-                {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-              </select>
-            </div>
-            <div>
               <label className="text-xs font-bold text-[#718394] block mb-1">القسم</label>
               <select value={monthlyDept} onChange={(e) => setMonthlyDept(e.target.value)} className={inputClass}>
                 <option value="">كل الأقسام</option>
@@ -3214,15 +3132,6 @@ export const HrHub: React.FC<HrHubProps> = ({
                   className={inputClass}
                   required
                 />
-                <select
-                  value={deviceForm.branchId}
-                  onChange={(e) => setDeviceForm({ ...deviceForm, branchId: e.target.value })}
-                  className={inputClass}
-                  required={locations.length > 0}
-                >
-                  <option value="">{locations.length > 0 ? 'الفرع المرتبط *...' : 'الفرع المرتبط...'}</option>
-                  {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-                </select>
                 <select
                   value={deviceForm.adapterType}
                   onChange={(e) => setDeviceForm({ ...deviceForm, adapterType: e.target.value as HrBiometricAdapterType })}
@@ -4152,13 +4061,6 @@ export const HrHub: React.FC<HrHubProps> = ({
               <div>
                 <label className="text-xs font-bold text-[#718394] block mb-1">شهر الراتب</label>
                 <input type="month" value={payrollMonthInput} onChange={(e) => setPayrollMonthInput(e.target.value)} className={inputClass} />
-              </div>
-              <div>
-                <label className="text-xs font-bold text-[#718394] block mb-1">الفرع (اختياري)</label>
-                <select value={payrollBranchInput} onChange={(e) => setPayrollBranchInput(e.target.value)} className={inputClass}>
-                  <option value="">جميع الفروع</option>
-                  {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-                </select>
               </div>
               <button type="button" disabled={busy} onClick={() => void handleGeneratePayrollDraft()} className="fv-btn-primary px-5 py-2.5 rounded-xl text-xs font-black flex items-center gap-2">
                 <Plus size={15} /> إنشاء مسودة كشف المرتبات
@@ -5123,15 +5025,7 @@ export const HrHub: React.FC<HrHubProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
-              <div className="p-4 bg-[#F5FAFC] rounded-2xl border border-[#DFEAF0]">
-                <h4 className="text-xs font-black text-[#172B3A] mb-2">توزيع الموظفين حسب الفرع</h4>
-                {reportStats.byBranch.map(([b, count]) => (
-                  <div key={b} className="flex justify-between text-xs py-1 border-b border-[#DFEAF0] last:border-0">
-                    <span>{b}</span><strong className="fv-num">{count}</strong>
-                  </div>
-                ))}
-              </div>
+            <div className="grid grid-cols-1 gap-4 mt-6">
               <div className="p-4 bg-[#F5FAFC] rounded-2xl border border-[#DFEAF0]">
                 <h4 className="text-xs font-black text-[#172B3A] mb-2">توزيع الموظفين حسب القسم</h4>
                 {reportStats.byDept.map(([d, count]) => (
@@ -5232,53 +5126,7 @@ export const HrHub: React.FC<HrHubProps> = ({
               </div>
             </div>
 
-            {locations.length > 0 && (
-              <div>
-                <h4 className="text-xs font-black text-[#087F8C] mb-2">مواعيد الورديات المخصصة للفروع</h4>
-                <div className="space-y-2">
-                  {locations.map((loc) => {
-                    const bCfg = settingsDraft.branchSchedules[loc.id] || {
-                      workingDays: settingsDraft.companyWorkingDays,
-                      shiftName: settingsDraft.defaultShiftName,
-                      shiftStart: settingsDraft.defaultShiftStart,
-                      shiftEnd: settingsDraft.defaultShiftEnd,
-                    };
-                    return (
-                      <div key={loc.id} className="grid grid-cols-1 md:grid-cols-4 gap-2 items-center bg-[#F5FAFC] p-3 rounded-xl border border-[#DFEAF0]">
-                        <span className="text-xs font-black text-[#172B3A]">{loc.name}</span>
-                        <input
-                          type="text"
-                          value={bCfg.shiftName}
-                          onChange={(e) => setSettingsDraft({
-                            ...settingsDraft,
-                            branchSchedules: { ...settingsDraft.branchSchedules, [loc.id]: { ...bCfg, shiftName: e.target.value } },
-                          })}
-                          className={inputClass}
-                        />
-                        <input
-                          type="time"
-                          value={bCfg.shiftStart}
-                          onChange={(e) => setSettingsDraft({
-                            ...settingsDraft,
-                            branchSchedules: { ...settingsDraft.branchSchedules, [loc.id]: { ...bCfg, shiftStart: e.target.value } },
-                          })}
-                          className={inputClass}
-                        />
-                        <input
-                          type="time"
-                          value={bCfg.shiftEnd}
-                          onChange={(e) => setSettingsDraft({
-                            ...settingsDraft,
-                            branchSchedules: { ...settingsDraft.branchSchedules, [loc.id]: { ...bCfg, shiftEnd: e.target.value } },
-                          })}
-                          className={inputClass}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
@@ -5310,25 +5158,15 @@ export const HrHub: React.FC<HrHubProps> = ({
           {/* Official Holidays Management */}
           <div className={cardClass}>
             <h3 className="text-base font-black text-[#172B3A] mb-4">العطلات والإجازات الرسمية ({bundle.holidays.length})</h3>
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mb-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
               <input type="text" placeholder="مناسبة العطلة..." value={holidayTitle} onChange={(e) => setHolidayTitle(e.target.value)} className={inputClass} />
               <input type="date" value={holidayDate} onChange={(e) => setHolidayDate(e.target.value)} className={inputClass} />
-              <select
-                value={holidayBranchId}
-                onChange={(e) => setHolidayBranchId(e.target.value)}
-                className={inputClass}
-                required={locations.length > 0}
-              >
-                <option value="">{locations.length > 0 ? '-- اختر الفرع * --' : 'جميع الفروع'}</option>
-                {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-              </select>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => {
                   if (!holidayTitle.trim() || !holidayDate) return toast.error('الاسم والتاريخ مطلوبان');
-                  if (locations.length > 0 && !holidayBranchId) return toast.error('يرجى تحديد الفرع للعطلة الرسمية');
-                  const loc = locations.find((l) => l.id === holidayBranchId);
+                  const loc = locations.find((l) => l.isMain) || locations[0];
                   void addHrHoliday({
                     title: holidayTitle,
                     holidayDate,

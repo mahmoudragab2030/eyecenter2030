@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { withMinSpin } from '@/lib/refreshSpin';
 import { performFullBackupExport, performFullBackupRestore } from './backupClient';
+import { isEncryptedBackupEnvelope, validateBackupPayload } from './backupIntegrity';
 import {
   deleteDriveFile,
   downloadDriveFileBlob,
@@ -290,10 +291,18 @@ export const GoogleDrivePanel: React.FC<GoogleDrivePanelProps> = ({
     try {
       const rawText = await downloadDriveFileText(token, target.id);
       const parsed = JSON.parse(rawText);
-      if (parsed?.format !== 'barrada-backup-v1') {
+      if (isEncryptedBackupEnvelope(parsed)) {
         setFeedback({
           type: 'error',
-          message: `الملف "${target.name}" لا يطابق صيغة النسخ الاحتياطية الخاصة بالنظام.`,
+          message: `الملف "${target.name}" مشفّر (AES-256-GCM). قم بتنزيله ثم استعده عبر زر "رفع ملف النسخة الاحتياطية" لإدخال كلمة مرور فك التشفير بأمان.`,
+        });
+        return;
+      }
+      const validation = await validateBackupPayload(parsed);
+      if (!validation.ok) {
+        setFeedback({
+          type: 'error',
+          message: validation.errors[0] || `الملف "${target.name}" لا يطابق صيغة النسخ الاحتياطية الخاصة بالنظام.`,
         });
         return;
       }

@@ -274,13 +274,11 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
         r =>
           r.bookingStatus !== 'cancelled' &&
           r.remainingBalance > 0 &&
-          (r.financialStatus === 'غير مدفوع' || r.financialStatus === 'مدفوع جزئيًا') &&
-          (!isSpecificBranch || r.branchId === selectedBranchId),
+          (r.financialStatus === 'غير مدفوع' || r.financialStatus === 'مدفوع جزئيًا'),
       );
       setPendingRecords(unpaidOrPartial);
       const mappedAccs: AccountingAccount[] = Array.isArray(accRes.data)
         ? accRes.data
-            .filter((a: any) => !isSpecificBranch || String(a.branch_id || '') === selectedBranchId)
             .map((a: any) => ({
             id: String(a.id),
             accountType: a.account_type === 'bank' ? 'bank' : 'cashbox',
@@ -405,13 +403,8 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
     };
   }, []);
 
-  // Filter payments based on selected branch and search criteria
-  const isSpecificBranch = Boolean(selectedBranchId && selectedBranchId !== 'all');
+  // Filter payments based on search criteria
   const filteredPayments = payments.filter(p => {
-    if (isSpecificBranch) {
-      const pBranch = p.branch_id || (p.booking_id ? bookingBranchMap.get(p.booking_id) : undefined);
-      if (pBranch !== selectedBranchId) return false;
-    }
     let matches = true;
     
     if (searchName) {
@@ -437,24 +430,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
     return matches;
   });
 
-  const branchPaymentIdSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of payments) {
-      const pBranch = p.branch_id || (p.booking_id ? bookingBranchMap.get(p.booking_id) : undefined);
-      if (!isSpecificBranch || pBranch === selectedBranchId) {
-        set.add(p.id);
-      }
-    }
-    return set;
-  }, [payments, bookingBranchMap, isSpecificBranch, selectedBranchId]);
-
-  const visibleNotifications = useMemo(
-    () =>
-      isSpecificBranch
-        ? notifications.filter(n => Boolean(n.payment_id && branchPaymentIdSet.has(n.payment_id)))
-        : notifications,
-    [isSpecificBranch, notifications, branchPaymentIdSet],
-  );
+  const visibleNotifications = notifications;
 
   // Calculate totals
   const totalPaidAmount = filteredPayments

@@ -96,6 +96,14 @@ const createInitialTables = (): Record<string, Row[]> => ({
       icon_name: "Eye",
       color: "text-blue-600",
       price: 350,
+      is_active: true,
+      is_publicly_bookable: true,
+      is_staff_bookable: true,
+      available_from: null,
+      available_until: null,
+      use_custom_schedule: false,
+      weekly_schedule: {},
+      unavailable_message: null,
       created_at: new Date().toISOString(),
     },
     {
@@ -105,6 +113,14 @@ const createInitialTables = (): Record<string, Row[]> => ({
       icon_name: "Zap",
       color: "text-indigo-600",
       price: 400,
+      is_active: true,
+      is_publicly_bookable: true,
+      is_staff_bookable: true,
+      available_from: null,
+      available_until: null,
+      use_custom_schedule: false,
+      weekly_schedule: {},
+      unavailable_message: null,
       created_at: new Date().toISOString(),
     },
     {
@@ -114,6 +130,14 @@ const createInitialTables = (): Record<string, Row[]> => ({
       icon_name: "ScanEye",
       color: "text-teal-600",
       price: 400,
+      is_active: true,
+      is_publicly_bookable: true,
+      is_staff_bookable: true,
+      available_from: null,
+      available_until: null,
+      use_custom_schedule: false,
+      weekly_schedule: {},
+      unavailable_message: null,
       created_at: new Date().toISOString(),
     },
     {
@@ -123,6 +147,14 @@ const createInitialTables = (): Record<string, Row[]> => ({
       icon_name: "Activity",
       color: "text-rose-600",
       price: 400,
+      is_active: true,
+      is_publicly_bookable: true,
+      is_staff_bookable: true,
+      available_from: null,
+      available_until: null,
+      use_custom_schedule: false,
+      weekly_schedule: {},
+      unavailable_message: null,
       created_at: new Date().toISOString(),
     },
   ],
@@ -262,6 +294,7 @@ const createInitialTables = (): Record<string, Row[]> => ({
   partner_audit_logs: [],
   patients: [],
   clinic_locations: [],
+  clinic_schedule_exceptions: [],
   staff_branch_assignments: [],
   doctor_branch_assignments: [],
   service_branch_assignments: [],
@@ -470,9 +503,23 @@ const createInitialTables = (): Record<string, Row[]> => ({
       id: 1,
       auto_sync_today_bookings: true,
       delay_threshold_minutes: 30,
+      delay_warning_minutes: 20,
       enable_operational_stages: true,
       default_queue_sort: "arrival_then_appointment",
       require_cancel_reason: false,
+      priority_order_enabled: true,
+      display_enabled: true,
+      display_welcome_message: "أهلاً بكم في مركز برادة للعيون — يرجى الانتظار حتى ظهور رقم دوركم",
+      display_refresh_seconds: 10,
+      display_page_size: 8,
+      display_page_interval_seconds: 8,
+      display_show_doctor: true,
+      display_show_room: true,
+      display_show_stage: true,
+      display_audio_enabled: true,
+      display_voice_announcement: true,
+      display_fullscreen_hint: true,
+      doctor_rooms: {},
       updated_by_staff_id: null,
       updated_by_staff_name: null,
       updated_at: new Date().toISOString(),
@@ -661,6 +708,16 @@ function populateAndValidateMockBookingSchedule(
 ): { code: string; message: string } | null {
   if (!item.branch_id && item.location_id) item.branch_id = item.location_id;
   if (!item.location_id && item.branch_id) item.location_id = item.branch_id;
+  if (!item.location_id) {
+    const mainLoc =
+      tables.clinic_locations.find((l) => l.is_main === true && l.is_active !== false) ||
+      tables.clinic_locations.find((l) => l.is_active !== false) ||
+      tables.clinic_locations[0];
+    if (mainLoc) {
+      item.location_id = mainLoc.id;
+      item.branch_id = mainLoc.id;
+    }
+  }
   if (item.location_id) {
     const loc = tables.clinic_locations.find((l) => l.id === item.location_id);
     if (loc) {
@@ -673,71 +730,41 @@ function populateAndValidateMockBookingSchedule(
 
   if (item.status !== "confirmed") return null;
 
-  // Enforce doctor-branch assignment strictly (cannot be bypassed) whenever assignments exist
-  const branchIdCheck = item.branch_id || item.location_id;
-  const resolvedDocForBranch = tables.doctors.find(
-    (d) => d.id === item.doctor_id || d.name === item.doctor_name,
-  );
-  if (branchIdCheck && resolvedDocForBranch) {
-    const hasAnyAssignments = tables.doctor_branch_assignments.some(
-      (a) => a.branch_id === branchIdCheck || a.doctor_id === resolvedDocForBranch.id,
-    );
-    if (hasAnyAssignments) {
-      const assign = tables.doctor_branch_assignments.find(
-        (a) => a.branch_id === branchIdCheck && a.doctor_id === resolvedDocForBranch.id,
-      );
-      if (!assign) {
-        return { code: "P0001", message: "DOCTOR_NOT_ASSIGNED_TO_BRANCH" };
-      }
-      if (assign.is_active === false) {
-        return { code: "P0001", message: "DOCTOR_INACTIVE_AT_BRANCH" };
-      }
-      const overrideForSchedule = String(item.override_reason || "").trim();
-      if (!overrideForSchedule) {
-        if (
-          Array.isArray(assign.available_dates) &&
-          assign.available_dates.length > 0 &&
-          item.date &&
-          !assign.available_dates.includes(String(item.date))
-        ) {
-          return { code: "P0001", message: "DOCTOR_UNAVAILABLE_AT_BRANCH_DATE" };
-        }
-        const docSched = assign.weekly_schedule as
-          | Record<string, { enabled?: boolean; shifts?: Array<{ start?: string; end?: string }> }>
-          | null
-          | undefined;
-        if (docSched && typeof docSched === "object" && Object.keys(docSched).length > 0 && item.date) {
-          const dowDoc = String(new Date(`${String(item.date)}T12:00:00Z`).getUTCDay());
-          const dayDocCfg = docSched[dowDoc];
-          if (!dayDocCfg || dayDocCfg.enabled !== true) {
-            return { code: "P0001", message: "DOCTOR_UNAVAILABLE_AT_BRANCH_DATE" };
-          }
-          const docShifts = Array.isArray(dayDocCfg.shifts) ? dayDocCfg.shifts : [];
-          if (docShifts.length > 0 && item.time) {
-            const slotDocMin = parseMockSlotMinutes(String(item.time));
-            const inDocShift =
-              slotDocMin >= 0 &&
-              docShifts.some((s) => {
-                const start = parseMockHhmmMinutes(String(s?.start || ""));
-                const end = parseMockHhmmMinutes(String(s?.end || ""));
-                return start >= 0 && end > start && slotDocMin >= start && slotDocMin < end;
-              });
-            if (!inDocShift) {
-              return { code: "P0001", message: "DOCTOR_OUTSIDE_BRANCH_HOURS" };
-            }
-          }
-        }
-      }
-    }
-  }
-
+  // Single-branch mode: all doctors practice at the unified clinic location.
   const overrideReason = String(item.override_reason || "").trim();
   if (overrideReason) return null;
 
   const totalLocations = tables.clinic_locations.length;
   const activeLocations = tables.clinic_locations.filter((l) => l.is_active !== false).length;
 
-  if (item.location_id) {
+  // Check active clinic schedule exception override for the booking date
+  const excRows = Array.isArray(tables.clinic_schedule_exceptions)
+    ? tables.clinic_schedule_exceptions
+    : [];
+  const activeExc = excRows.find(
+    (e) =>
+      e.is_active !== false &&
+      String(e.exception_date) === String(item.date) &&
+      (!e.location_id || !item.location_id || e.location_id === item.location_id),
+  );
+
+  if (activeExc) {
+    if (activeExc.is_closed !== false) {
+      return { code: "P0001", message: "CLINIC_EXCEPTION_CLOSED" };
+    }
+    const slotMin = parseMockSlotMinutes(String(item.time || ""));
+    const excShifts = Array.isArray(activeExc.shifts) ? activeExc.shifts : [];
+    const inExcShift =
+      slotMin >= 0 &&
+      excShifts.some((s: { start?: string; end?: string }) => {
+        const start = parseMockHhmmMinutes(String(s?.start || ""));
+        const end = parseMockHhmmMinutes(String(s?.end || ""));
+        return start >= 0 && end > start && slotMin >= start && slotMin < end;
+      });
+    if (!inExcShift) {
+      return { code: "P0001", message: "OUTSIDE_EXCEPTION_HOURS" };
+    }
+  } else if (item.location_id) {
     const loc = tables.clinic_locations.find((l) => l.id === item.location_id);
     if (!loc) return { code: "P0001", message: "LOCATION_NOT_FOUND" };
     if (loc.is_active === false) return { code: "P0001", message: "LOCATION_INACTIVE" };
@@ -763,6 +790,49 @@ function populateAndValidateMockBookingSchedule(
     return { code: "P0001", message: "LOCATION_REQUIRED" };
   } else if (totalLocations > 0 && activeLocations === 0) {
     return { code: "P0001", message: "LOCATION_INACTIVE" };
+  }
+
+  // Check service availability & custom weekly schedule
+  const svcRow = tables.services.find(
+    (s) => String(s.title || "").trim() === String(item.service || "").trim(),
+  );
+  if (svcRow) {
+    const isStaffBooking = item.booking_source === "staff" || item.booking_source === "admin";
+    if (svcRow.is_active === false) {
+      return { code: "P0001", message: "SERVICE_DISABLED" };
+    }
+    if (!isStaffBooking && svcRow.is_publicly_bookable === false) {
+      return { code: "P0001", message: "SERVICE_NOT_PUBLIC" };
+    }
+    if (isStaffBooking && svcRow.is_staff_bookable === false) {
+      return { code: "P0001", message: "SERVICE_NOT_STAFF_BOOKABLE" };
+    }
+    if (svcRow.available_from && String(item.date) < String(svcRow.available_from)) {
+      return { code: "P0001", message: "SERVICE_OUT_OF_DATE_RANGE" };
+    }
+    if (svcRow.available_until && String(item.date) > String(svcRow.available_until)) {
+      return { code: "P0001", message: "SERVICE_OUT_OF_DATE_RANGE" };
+    }
+    if (svcRow.use_custom_schedule === true && svcRow.weekly_schedule) {
+      const dow = String(new Date(`${String(item.date)}T12:00:00Z`).getUTCDay());
+      const svcSched = svcRow.weekly_schedule as Record<string, { enabled?: boolean; shifts?: Array<{ start?: string; end?: string }> }>;
+      const dayCfg = svcSched[dow];
+      if (!dayCfg || dayCfg.enabled !== true) {
+        return { code: "P0001", message: "SERVICE_CLOSED_DAY" };
+      }
+      const slotMin = parseMockSlotMinutes(String(item.time || ""));
+      const shifts = Array.isArray(dayCfg.shifts) ? dayCfg.shifts : [];
+      const inShift =
+        slotMin >= 0 &&
+        shifts.some((s) => {
+          const start = parseMockHhmmMinutes(String(s?.start || ""));
+          const end = parseMockHhmmMinutes(String(s?.end || ""));
+          return start >= 0 && end > start && slotMin >= start && slotMin < end;
+        });
+      if (!inShift) {
+        return { code: "P0001", message: "SERVICE_OUTSIDE_HOURS" };
+      }
+    }
   }
 
   const doc = tables.doctors.find((d) => d.id === item.doctor_id || d.name === item.doctor_name);
@@ -2561,8 +2631,11 @@ function makeQueryBuilder(tableName: string) {
                 }
               } else if (
                 nextRow.current_stage !== rows[i].current_stage ||
+                nextRow.stage_status !== rows[i].stage_status ||
                 nextRow.call_order !== rows[i].call_order ||
                 nextRow.is_called !== rows[i].is_called ||
+                nextRow.call_count !== rows[i].call_count ||
+                nextRow.skip_count !== rows[i].skip_count ||
                 nextRow.priority_level !== rows[i].priority_level ||
                 nextRow.priority_reason !== rows[i].priority_reason
               ) {
@@ -6902,14 +6975,31 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
         }
         case "backup_export": {
           const exportedTables: Record<string, Row[]> = {};
+          const tableCounts: Record<string, number> = {};
+          let totalRows = 0;
           for (const [tableName, rows] of Object.entries(tables)) {
             if (tableName === "payment_gateway_secrets") continue;
-            exportedTables[tableName] = cloneMockValue(Array.isArray(rows) ? rows : []);
+            const cloned = cloneMockValue(Array.isArray(rows) ? rows : []);
+            exportedTables[tableName] = cloned;
+            tableCounts[tableName] = cloned.length;
+            totalRows += cloned.length;
           }
           return {
             data: {
               format: "barrada-backup-v1",
               exported_at: new Date().toISOString(),
+              schema_version: "0057_backup_security_and_monitoring.sql",
+              excluded_tables: [
+                {
+                  table: "payment_gateway_secrets",
+                  reason: "بيانات اعتماد بوابة الدفع المشفرة (Paymob) مستبعدة عمداً من النسخ العادية لمنع تسريب الأسرار.",
+                },
+              ],
+              table_count: Object.keys(exportedTables).length,
+              total_rows: totalRows,
+              table_counts: tableCounts,
+              storage_objects_count: 0,
+              storage_buckets_manifest: [],
               tables: exportedTables,
             },
             error: null,
@@ -6929,10 +7019,16 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
           }
 
           const summary: Record<string, number> = {};
+          const expectedCounts: Record<string, number> = {};
+          const mismatches: Array<{ table: string; expected: number; restored: number }> = [];
           for (const [tableName, rawRows] of Object.entries(rawTables)) {
             if (tableName === "payment_gateway_secrets" || !Array.isArray(rawRows) || rawRows.length === 0) {
               continue;
             }
+            const validCount = rawRows.filter(
+              (r) => Boolean(r && typeof r === "object" && !Array.isArray(r)),
+            ).length;
+            expectedCounts[tableName] = validCount;
             if (!Array.isArray(tables[tableName])) {
               tables[tableName] = [];
             }
@@ -6943,6 +7039,9 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
               if (validSettingsRows.length > 0) {
                 tables.app_settings = validSettingsRows;
                 summary.app_settings = validSettingsRows.length;
+              }
+              if ((summary.app_settings ?? 0) !== validCount) {
+                mismatches.push({ table: tableName, expected: validCount, restored: summary.app_settings ?? 0 });
               }
               continue;
             }
@@ -6961,6 +7060,9 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
               count++;
             }
             if (count > 0) summary[tableName] = count;
+            if (count !== validCount) {
+              mismatches.push({ table: tableName, expected: validCount, restored: count });
+            }
           }
 
           syncProfilesToMockAuth(tables.profiles || []);
@@ -6974,6 +7076,198 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
             data: {
               restored: summary,
               backup_date: (payload.exported_at as string | undefined) ?? null,
+              validation: {
+                verified: mismatches.length === 0,
+                expected_counts: expectedCounts,
+                mismatches,
+              },
+            },
+            error: null,
+          };
+        }
+        case "backup_get_monitoring_summary": {
+          const coveredTables = Object.keys(tables).filter((t) => t !== "payment_gateway_secrets");
+          return {
+            data: {
+              last_successful_backup: null,
+              recent_backups: [],
+              recent_restores: [],
+              failed_last_7_days: 0,
+              current_schema_version: "0057_backup_security_and_monitoring.sql",
+              covered_tables_count: coveredTables.length,
+              storage_objects_count: 0,
+            },
+            error: null,
+          };
+        }
+        case "get_public_queue_display": {
+          if (typeof window !== "undefined") {
+            try {
+              if (window.localStorage.getItem(MOCK_TABLES_STORAGE_KEY)) {
+                syncMockTablesFromStorage();
+              }
+            } catch {
+              // ignore storage access errors
+            }
+          }
+          const safeParams = params && typeof params === "object" ? params : {};
+          const today = mockCairoTodayStr();
+          const settings = tables.patient_queue_settings[0] || {};
+          const displayEnabled = settings.display_enabled !== false;
+          const showDoctor = settings.display_show_doctor !== false;
+          const showRoom = settings.display_show_room !== false;
+          const showStage = settings.display_show_stage !== false;
+          const priorityEnabled = settings.priority_order_enabled !== false;
+          const doctorRooms = (settings.doctor_rooms && typeof settings.doctor_rooms === "object"
+            ? settings.doctor_rooms
+            : {}) as Record<string, string>;
+          const defaultLimit = Math.min(Math.max(Number(settings.display_page_size || 8), 2), 20);
+          const safeLimit = Math.min(Math.max(Number(safeParams._limit ?? defaultLimit), 1), 50);
+          const safeOffset = Math.max(Math.floor(Number(safeParams._offset || 0)), 0);
+
+          const waitingStages = new Set([
+            "وصل المريض",
+            "تم التسجيل والاستقبال",
+            "في انتظار الطبيب",
+            "في انتظار الفحوصات",
+            "العودة للطبيب",
+          ]);
+          const inProgressStages = new Set(["داخل الكشف", "داخل الفحوصات"]);
+
+          const mapPublicStage = (stage: unknown, isCalled: boolean) => {
+            if (isCalled) return "جاري النداء";
+            const s = String(stage || "");
+            if (s === "تم الحجز") return "بانتظار الوصول";
+            if (s === "داخل الكشف") return "داخل الكشف";
+            if (s === "في انتظار الفحوصات" || s === "داخل الفحوصات") return "قسم الفحوصات";
+            if (s === "العودة للطبيب") return "متابعة الدور";
+            if (s === "تم إنهاء الزيارة") return "مكتمل";
+            return "في الانتظار";
+          };
+
+          const priorityRank = (level: unknown) => {
+            if (!priorityEnabled) return 0;
+            const l = String(level || "normal");
+            if (l === "emergency") return 0;
+            if (l === "urgent") return 1;
+            if (l === "priority") return 2;
+            return 3;
+          };
+
+          const todayEntries = tables.patient_queue_entries.filter(
+            (q) => String(q.queue_date || "").slice(0, 10) === today,
+          );
+
+          const isWaitingRow = (q: Row) =>
+            (q.primary_status === "وصل المريض" && waitingStages.has(String(q.current_stage || ""))) ||
+            q.primary_status === "تم الحجز";
+
+          const isInProgressRow = (q: Row) =>
+            q.primary_status === "وصل المريض" && inProgressStages.has(String(q.current_stage || ""));
+
+          const waitingCount = todayEntries.filter(isWaitingRow).length;
+          const inProgressCount = todayEntries.filter(isInProgressRow).length;
+          const completedCount = todayEntries.filter(
+            (q) => q.primary_status === "تم إنهاء الزيارة",
+          ).length;
+
+          const allUpcoming = todayEntries
+            .filter((q) => !q.is_called && isWaitingRow(q))
+            .sort((a, b) => {
+              const ta = a.primary_status === "وصل المريض" ? 0 : 1;
+              const tb = b.primary_status === "وصل المريض" ? 0 : 1;
+              if (ta !== tb) return ta - tb;
+              const pa = priorityRank(a.priority_level);
+              const pb = priorityRank(b.priority_level);
+              if (pa !== pb) return pa - pb;
+              const oa = Number(a.call_order ?? a.queue_number ?? 0);
+              const ob = Number(b.call_order ?? b.queue_number ?? 0);
+              if (oa !== ob) return oa - ob;
+              return Number(a.queue_number || 0) - Number(b.queue_number || 0);
+            });
+
+          const buildSafeItem = (q: Row, isCalled: boolean) => {
+            const roomRaw = String(q.room_label || doctorRooms[String(q.doctor_name || "")] || "").trim();
+            const item: Record<string, unknown> = {
+              queue_number: Number(q.queue_number || 0),
+              is_priority: String(q.priority_level || "normal") !== "normal",
+            };
+            if (isCalled) {
+              if (q.called_at) item.called_at = String(q.called_at);
+              item.call_count = Number(q.call_count || 1);
+            }
+            if (showDoctor && q.doctor_name) item.doctor_name = String(q.doctor_name);
+            if (showRoom && roomRaw) item.room_label = roomRaw;
+            if (showStage) item.public_stage = mapPublicStage(q.current_stage, isCalled);
+            return item;
+          };
+
+          const getSortTime = (q: Row) => {
+            const raw = q.is_called
+              ? q.called_at
+              : q.stage_started_at || q.called_at || q.updated_at;
+            return raw ? new Date(String(raw)).getTime() || 0 : 0;
+          };
+
+          const currentCalled = displayEnabled
+            ? todayEntries
+                .filter(
+                  (q) =>
+                    q.primary_status === "وصل المريض" &&
+                    (Boolean(q.is_called) || inProgressStages.has(String(q.current_stage || ""))),
+                )
+                .sort((a, b) => {
+                  const ca = a.is_called ? 1 : 0;
+                  const cb = b.is_called ? 1 : 0;
+                  if (ca !== cb) return cb - ca;
+                  const ta = getSortTime(a);
+                  const tb = getSortTime(b);
+                  if (ta !== tb) return tb - ta;
+                  return Number(a.queue_number || 0) - Number(b.queue_number || 0);
+                })
+                .slice(0, 6)
+                .map((q) => buildSafeItem(q, Boolean(q.is_called)))
+            : [];
+
+          const upcoming = displayEnabled
+            ? allUpcoming.slice(safeOffset, safeOffset + safeLimit).map((q) => buildSafeItem(q, false))
+            : [];
+
+          return {
+            data: {
+              display_enabled: displayEnabled,
+              queue_date: today,
+              server_time: new Date().toISOString(),
+              settings: {
+                welcome_message:
+                  String(settings.display_welcome_message || "").trim() ||
+                  "أهلاً بكم في مركز برادة للعيون — يرجى الانتظار حتى ظهور رقم دوركم",
+                refresh_seconds: Math.min(Math.max(Number(settings.display_refresh_seconds || 10), 5), 120),
+                page_size: defaultLimit,
+                page_interval_seconds: Math.min(
+                  Math.max(Number(settings.display_page_interval_seconds || 8), 3),
+                  60,
+                ),
+                show_doctor: showDoctor,
+                show_room: showRoom,
+                show_stage: showStage,
+                audio_enabled: settings.display_audio_enabled !== false,
+                voice_announcement: settings.display_voice_announcement !== false,
+                fullscreen_hint: settings.display_fullscreen_hint !== false,
+              },
+              stats: {
+                waiting_count: waitingCount,
+                in_progress_count: inProgressCount,
+                completed_count: completedCount,
+                total_active_count: waitingCount + inProgressCount,
+              },
+              pagination: {
+                total_upcoming: allUpcoming.length,
+                limit: safeLimit,
+                offset: safeOffset,
+              },
+              current_called: currentCalled,
+              upcoming,
             },
             error: null,
           };

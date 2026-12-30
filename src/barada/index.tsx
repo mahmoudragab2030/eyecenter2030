@@ -15,6 +15,7 @@ import { usePublicSiteData } from '@/hooks/usePublicSiteData';
 import { mapDoctorRow, mapServiceRow, mapHeroRow, mapPartnerRow, applySettingsRow, settingsToRow } from './publicData';
 import { DATA_RESTORED_EVENT, downloadFullBackup, restoreFromFile } from './backupClient';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
+import { BackupMonitoringPanel } from './BackupMonitoringPanel';
 import { runBookingTestMode } from './bookingTestMode';
 import { EGYPT_CENTERS } from './egyptData';
 import PatientStats from './PatientStats';
@@ -40,7 +41,7 @@ import {
   ClipboardList, Scan, UserRound, BriefcaseMedical, Bandage, Microscope as MicroscopeIcon,
   ArrowRight, GraduationCap, Briefcase, EyeOff, LayoutList, ShieldAlert, Scale, Info, Share2,
   TrendingUp, PieChart, Users as UsersIcon, Landmark, Building2, Handshake,
-  CreditCard, Wallet, Copy, ArrowLeft, Youtube, Instagram, Video
+  CreditCard, Wallet, Copy, ArrowLeft, Youtube, Instagram, Video, Power
 } from 'lucide-react';
 
 import { ContractingSelector, ContractingManager, ContractingCompany, CONTRACTING_CHANGED_EVENT } from './contracting';
@@ -66,6 +67,7 @@ import { canAccessSection, canLookupOperationPatientDemographics, firstAccessibl
 import { AccountingHub } from './AccountingHub';
 import { PatientManagementModal } from './PatientManagementModal';
 import { StaffBookingModal, type StaffBookingSubmitPayload } from './StaffBookingModal';
+import { isClosedWorkingHoursText, workingHoursToWeeklySchedule } from './bookingValidation';
 import { ensureClinicErpSchemaReady, findDuplicatePatient, listPatients, recordClinicAudit, type PatientRecord } from './patientsService';
 import {
   calculatePatientAge,
@@ -101,30 +103,26 @@ import {
 import type { MarketingCampaignRecord, MarketingLeadRecord } from './marketingTypes';
 import { ClinicGoogleMapModal } from '@/components/ClinicGoogleMapModal';
 import { LocationsSettingsPanel } from './LocationsSettingsPanel';
-import { BranchSwitcherBar } from './BranchSwitcherBar';
-import { DoctorBranchAssignmentsEditor } from './DoctorBranchAssignmentsEditor';
+import { ServiceAvailabilityEditor } from './ServiceAvailabilityEditor';
 import {
-  assignServiceToBranch,
-  canManageBranchDoctors,
-  filterDoctorsByBranch,
-  getAccessibleBranches,
-  getDoctorAssignedBranches,
-  getDoctorBranchSlotsForDate,
-  isDoctorAssignedToBranch,
+  isServiceBookableOnDate,
+  resolveClinicShiftsForDate,
+  resolveEffectiveShifts,
+  rowToScheduleException,
+  serviceAvailabilityToDbPatch,
+  validateServiceAvailability,
+  type ScheduleException,
+  type ServiceAvailabilityConfig,
+} from './scheduleAvailability';
+import type { WeeklySchedule } from './clinicLocations';
+import {
   mapDoctorBranchAssignmentRows,
-  recordBranchIdOf,
-  resolveDoctorBranchShiftsForDate,
-  resolveDoctorDatesForBranch,
-  resolveInitialBranchSelection,
   resolveMainBranch,
-  setDoctorBranchAssignments,
   type BranchFilterValue,
   type DoctorBranchAssignment,
-  type DoctorBranchAssignmentDraft,
   type ServiceBranchAssignment,
   type StaffBranchAssignment,
 } from './branchService';
-import { canAccessBranch, filterRowsByBranchScope } from './permissions';
 import {
   extractBranchContactSettings,
   filterSameDaySlotsFromCurrentHour,
@@ -405,7 +403,16 @@ interface ServiceItem {
   iconName: string;
   color: string;
   price: number;
+  dbId?: string;
   branchId?: string;
+  isActive?: boolean;
+  isPubliclyBookable?: boolean;
+  isStaffBookable?: boolean;
+  availableFrom?: string | null;
+  availableUntil?: string | null;
+  useCustomSchedule?: boolean;
+  weeklySchedule?: WeeklySchedule | null;
+  unavailableMessage?: string | null;
 }
 
 interface PaymentMethod {
@@ -734,6 +741,7 @@ const BookingModal = ({
     settings,
     selectedOffer,
     locations = [],
+    scheduleExceptions = [],
     doctorBranchAssignments = [],
     allowSameDay = false
 }: { 
@@ -748,6 +756,7 @@ const BookingModal = ({
     settings: AppSettings;
     selectedOffer?: OfferRecord | null;
     locations?: ClinicLocation[];
+    scheduleExceptions?: ScheduleException[];
     doctorBranchAssignments?: DoctorBranchAssignment[];
     allowSameDay?: boolean;
 }) => {
@@ -875,49 +884,19 @@ const BookingModal = ({
         () => (locations || []).filter(l => l.isActive),
         [locations]
     );
-    const currentSelectedLocation = activeLocations.find(l => l.id === selectedLocationId) || null;
-    const hasConfiguredLocations = (locations || []).length > 0;
-
-    const getDocUuid = (d?: Doctor | null): string | undefined => d?.dbId;
-
-    const branchFilteredDoctors = React.useMemo(
+    const currentSelectedLocation = React.useMemo(
         () =>
-            hasConfiguredLocations && activeLocations.length > 0
-                ? selectedLocationId
-                    ? filterDoctorsByBranch<Doctor>(realtimeDoctors, selectedLocationId, realtimeAssignments, getDocUuid)
-                    : []
-                : realtimeDoctors,
-        [hasConfiguredLocations, activeLocations.length, selectedLocationId, realtimeDoctors, realtimeAssignments],
+            activeLocations.find(l => l.id === selectedLocationId) ||
+            resolveMainBranch(activeLocations) ||
+            activeLocations[0] ||
+            null,
+        [activeLocations, selectedLocationId]
     );
+    const hasConfiguredLocations = (locations || []).length > 0;
+    const branchFilteredDoctors = realtimeDoctors;
 
     const currentSelectedDoctor =
-        branchFilteredDoctors.find(d => d.id === selectedDoctorId) ||
         realtimeDoctors.find(d => d.id === selectedDoctorId);
-
-    const currentDoctorBranchCheck = React.useMemo(() => {
-        if (!currentSelectedLocation || !currentSelectedDoctor) return null;
-        return isDoctorAssignedToBranch(getDocUuid(currentSelectedDoctor), currentSelectedLocation.id, realtimeAssignments);
-    }, [currentSelectedLocation, currentSelectedDoctor, realtimeAssignments]);
-
-    const currentDoctorAssignedBranches = React.useMemo(() => {
-        const target = doctor || null;
-        if (!target || !getDocUuid(target)) return [];
-        return getDoctorAssignedBranches(getDocUuid(target), activeLocations, realtimeAssignments, { activeOnly: true });
-    }, [doctor, activeLocations, realtimeAssignments]);
-
-    const handleBranchChange = (nextBranchId: string) => {
-        setSelectedLocationId(nextBranchId);
-        if (selectedDoctorId) {
-            const allowed = filterDoctorsByBranch<Doctor>(realtimeDoctors, nextBranchId, realtimeAssignments, getDocUuid);
-            if (!allowed.some(d => d.id === selectedDoctorId)) {
-                setSelectedDoctorId(0);
-                setDate('');
-                setTime('');
-                return;
-            }
-        }
-        setTime('');
-    };
 
     // Confirmed bookings per hour + exact taken slots for the chosen doctor/date/location (works for visitors too)
     const [hourLoad, setHourLoad] = useState<Record<string, number>>({});
@@ -951,38 +930,46 @@ const BookingModal = ({
     const todayStr = cairoTodayStr();
     const tomorrowStr = addDaysStr(todayStr, 1);
     const editingId = initialData ? initialData.id : undefined;
-    const canEditSameDay = Boolean(initialData && allowSameDay);
+    const canEditSameDay = Boolean(allowSameDay);
     const baseDatesWithInitialSameDay = currentSelectedDoctor
-        ? resolveDoctorDatesForBranch({
-            doctorAvailableDates: currentSelectedDoctor.availableDates || [],
-            branch: currentSelectedLocation,
-            assignment: currentDoctorBranchCheck?.assignment || null,
-            todayStr,
-            allowSameDay: canEditSameDay,
-            preserveDate: initialData?.date,
-        })
+        ? (() => {
+            const raw = (currentSelectedDoctor.availableDates || []).filter(d => {
+                if (canEditSameDay ? d < todayStr : d <= todayStr) return false;
+                return !resolveClinicShiftsForDate(
+                    currentSelectedLocation,
+                    settings.workingHours,
+                    scheduleExceptions,
+                    d
+                ).isClosed;
+            });
+            if (initialData?.date && !raw.includes(initialData.date)) {
+                raw.push(initialData.date);
+            }
+            return raw.sort();
+        })()
         : [];
     const filteredAvailableDates = baseDatesWithInitialSameDay
         .filter(d => d === initialData?.date || !currentSelectedDoctor || !isDayFull(bookings, currentSelectedDoctor.id, d, currentSelectedDoctor.maxPatients, editingId));
 
-    // A select can display its first option while React still holds another doctor's or location's day.
+    // A select can display its first option while React still holds another doctor's or workplace's day.
     const availableDatesKey = filteredAvailableDates.join(',');
     useEffect(() => {
         if (!isOpen || !hasInitialized.current || !currentSelectedDoctor) return;
-        setDate(previous => resolveBookingDate(previous, availableDatesKey ? availableDatesKey.split(',') : []));
-    }, [isOpen, selectedDoctorId, selectedLocationId, availableDatesKey, !!currentSelectedDoctor]);
+        const validDates = availableDatesKey ? availableDatesKey.split(',') : [];
+        const nextDate = resolveBookingDate(date, validDates);
+        if (nextDate !== date) {
+            setDate(nextDate);
+            setTime('');
+        }
+    }, [isOpen, selectedDoctorId, currentSelectedLocation?.id, availableDatesKey, date, !!currentSelectedDoctor]);
 
     // Get service price based on selection
     const selectedService = services.find(s => s.title === service);
     const servicePrice = selectedService?.price || 0;
     
-    // Get doctor fee based on selection - respect optional per-branch custom fee; 0 for follow-up visits
+    // Get doctor fee based on selection; 0 for follow-up visits
     const isFollowUpVisit = service.includes('متابعة كشف') || service.includes('متابعة الكشف') || service.includes('متابعة عملية') || service.includes('متابعة العملية');
-    const baseDoctorFee =
-        currentDoctorBranchCheck?.assignment?.customFee !== undefined &&
-        currentDoctorBranchCheck?.assignment?.customFee !== null
-            ? Number(currentDoctorBranchCheck.assignment.customFee)
-            : (currentSelectedDoctor?.fee || 0);
+    const baseDoctorFee = currentSelectedDoctor?.fee || 0;
     const doctorFee = isFollowUpVisit ? 0 : baseDoctorFee;
     
     // Total required payment
@@ -997,31 +984,34 @@ const BookingModal = ({
         return () => window.removeEventListener(CONTRACTING_CHANGED_EVENT, load);
     }, [isOpen]);
 
+    const bookingChannel: 'public' | 'staff' = canEditSameDay ? 'staff' : 'public';
+    const selectableServices = React.useMemo(() => {
+        const filtered = services.filter(s => isServiceBookableOnDate(s, undefined, bookingChannel).available);
+        if (initialData?.service && !filtered.some(s => s.title === initialData.service)) {
+            const matched = services.find(s => s.title === initialData.service);
+            return matched ? [matched, ...filtered] : filtered;
+        }
+        return filtered;
+    }, [services, bookingChannel, initialData?.service]);
+
+    const effectiveBookingDay = React.useMemo(() => {
+        if (!date) return null;
+        return resolveEffectiveShifts({
+            location: currentSelectedLocation,
+            workingHours: settings.workingHours,
+            exceptions: scheduleExceptions,
+            service: selectedService,
+            date,
+            channel: bookingChannel,
+        });
+    }, [currentSelectedLocation, settings.workingHours, scheduleExceptions, selectedService, date, bookingChannel]);
+
     const getAvailableSlots = () => {
         if (!currentSelectedDoctor || !date) return [];
+        if (!effectiveBookingDay || effectiveBookingDay.isClosed) return [];
 
-        let candidateSlots = TIME_SLOTS;
-        if (currentSelectedLocation) {
-            candidateSlots = getDoctorBranchSlotsForDate(
-                currentSelectedLocation,
-                currentDoctorBranchCheck?.assignment || null,
-                date,
-            );
-            if (candidateSlots.length === 0) return [];
-        } else if (hasConfiguredLocations) {
-            // Locations are configured, wait until visitor chooses an active location
-            return [];
-        } else {
-            const friday = isFriday(date);
-            const hoursText = friday ? settings.workingHours.friday : settings.workingHours.weekdays;
-            const parsedHours = parseWorkingHoursText(hoursText);
-            if (parsedHours) {
-                candidateSlots = TIME_SLOTS.filter(slot => {
-                    const slotMinutes = timeSlotTo24hMinutes(slot);
-                    return slotMinutes >= parsedHours.start && slotMinutes < parsedHours.end;
-                });
-            }
-        }
+        let candidateSlots = effectiveBookingDay.slots;
+        if (candidateSlots.length === 0) return [];
 
         if (canEditSameDay && date === todayStr) {
             candidateSlots = filterSameDaySlotsFromCurrentHour(candidateSlots, date, {
@@ -1123,44 +1113,31 @@ const BookingModal = ({
                     : ''
             );
             setBookingType('cash');
-            setService(services[0]?.title || '');
-            // Branch-first initialization: if opened from a doctor working at exactly 1 active branch, auto-select it
+            const defaultSvc = services.find(s => isServiceBookableOnDate(s, undefined, canEditSameDay ? 'staff' : 'public').available) || services[0];
+            setService(defaultSvc?.title || '');
             const preselectedDoctor = doctor ? realtimeDoctors.find(d => d.id === doctor.id) || doctor : null;
-            const docBranches =
-                preselectedDoctor && preselectedDoctor.dbId
-                    ? getDoctorAssignedBranches(preselectedDoctor.dbId, activeLocations, realtimeAssignments, { activeOnly: true })
-                    : [];
-            const defaultLoc =
-                activeLocations.length === 1
-                    ? activeLocations[0]
-                    : docBranches.length === 1
-                        ? docBranches[0]
-                        : null;
+            const defaultLoc = resolveMainBranch(activeLocations) || activeLocations[0] || null;
             setSelectedLocationId(defaultLoc?.id || '');
-            const isDocAllowedInDefault =
-                preselectedDoctor &&
-                (!hasConfiguredLocations ||
-                    (defaultLoc &&
-                        isDoctorAssignedToBranch(preselectedDoctor.dbId, defaultLoc.id, realtimeAssignments).active));
-            const initialDocId = isDocAllowedInDefault ? preselectedDoctor!.id : 0;
+            const initialDocId = preselectedDoctor ? preselectedDoctor.id : 0;
             setSelectedDoctorId(initialDocId);
-            const initialAssign =
-                isDocAllowedInDefault && defaultLoc
-                    ? isDoctorAssignedToBranch(preselectedDoctor!.dbId, defaultLoc.id, realtimeAssignments).assignment || null
-                    : null;
-            const firstValidDate = isDocAllowedInDefault
-                ? resolveDoctorDatesForBranch({
-                    doctorAvailableDates: preselectedDoctor!.availableDates || [],
-                    branch: defaultLoc,
-                    assignment: initialAssign,
-                    todayStr,
-                })[0] || ''
+            const firstValidDate = preselectedDoctor
+                ? ((preselectedDoctor.availableDates || [])
+                    .filter(d => {
+                        if (canEditSameDay ? d < todayStr : d <= todayStr) return false;
+                        return !resolveClinicShiftsForDate(
+                            defaultLoc,
+                            settings.workingHours,
+                            scheduleExceptions,
+                            d
+                        ).isClosed;
+                    })
+                    .sort()[0] || '')
                 : '';
             setDate(firstValidDate);
             setTime('');
             setContractingId(undefined);
         }
-    }, [isOpen, initialData, doctor, services, realtimeDoctors, selectedOffer, activeLocations, realtimeAssignments, hasConfiguredLocations]);
+    }, [isOpen, initialData, doctor, services, realtimeDoctors, selectedOffer, activeLocations]);
 
     if (!isOpen) return null;
 
@@ -1293,67 +1270,32 @@ const BookingModal = ({
             alert('عذراً، اكتمل الحد الأقصى لعدد المرضى لهذا الطبيب في هذا اليوم. يرجى اختيار يوم آخر.');
             return;
         }
-        const effectiveBranchDates =
-            currentDoctorBranchCheck?.assignment?.availableDates &&
-            currentDoctorBranchCheck.assignment.availableDates.length > 0
-                ? currentDoctorBranchCheck.assignment.availableDates
-                : currentSelectedDoctor.availableDates;
-        if (!effectiveBranchDates.includes(date) && !(canEditSameDay && date === initialData?.date)) {
-            alert('عذراً، الطبيب غير متاح في هذا الفرع في هذا اليوم. يرجى اختيار يوم من أيام عمل الطبيب المتاحة فقط.');
+        const effectiveDoctorDates = currentSelectedDoctor.availableDates || [];
+        if (!effectiveDoctorDates.includes(date) && !(canEditSameDay && date === initialData?.date)) {
+            alert('عذراً، الطبيب غير متاح في هذا اليوم. يرجى اختيار يوم من أيام عمل الطبيب المتاحة فقط.');
             return;
         }
 
-        // === التحقق من مكان تقديم الخدمة والطبيب وأيام وساعات عمله بالفرع ===
-        if (hasConfiguredLocations) {
-            if (activeLocations.length === 0) {
-                alert('عذراً، لا توجد أماكن تقديم خدمة متاحة للحجز حالياً.');
-                return;
-            }
-            if (!currentSelectedLocation) {
-                alert('يرجى اختيار الفرع (مكان تقديم الخدمة) أولاً.');
-                return;
-            }
-            if (!currentSelectedLocation.isActive) {
-                alert('عذراً، هذا المكان معطل حالياً ولا يستقبل حجوزات جديدة.');
-                return;
-            }
-            if (currentDoctorBranchCheck?.enforced && !currentDoctorBranchCheck.assigned) {
-                alert(`عذراً، الطبيب المختار (${currentSelectedDoctor.name}) غير معيّن للعمل في فرع (${currentSelectedLocation.name}).`);
-                return;
-            }
-            if (currentDoctorBranchCheck?.enforced && !currentDoctorBranchCheck.active) {
-                alert(`عذراً، الطبيب المختار (${currentSelectedDoctor.name}) غير متاح حالياً للحجز في فرع (${currentSelectedLocation.name}).`);
-                return;
-            }
-            const locationShifts = getLocationShiftsForDate(currentSelectedLocation, date);
-            if (locationShifts.length === 0) {
-                alert(`عذراً، المكان المختار (${currentSelectedLocation.name}) مغلق في هذا اليوم حسب جدول العمل.`);
-                return;
-            }
-            const docBranchShifts = resolveDoctorBranchShiftsForDate(
-                currentSelectedLocation,
-                currentDoctorBranchCheck?.assignment || null,
-                date,
-            );
-            if (docBranchShifts.length === 0) {
-                alert(`عذراً، الطبيب (${currentSelectedDoctor.name}) لا يعمل في فرع (${currentSelectedLocation.name}) في هذا اليوم.`);
-                return;
-            }
-            if (time && !isSlotInLocationShifts(time, docBranchShifts)) {
-                alert(`عذراً، الوقت المختار خارج ساعات عمل الطبيب في فرع (${currentSelectedLocation.name}).`);
-                return;
-            }
-        } else if (time) {
-            const friday = isFriday(date);
-            const hoursText = friday ? settings.workingHours.friday : settings.workingHours.weekdays;
-            const parsed = parseWorkingHoursText(hoursText);
-            if (parsed) {
-                const selectedMinutes = timeSlotTo24hMinutes(time);
-                if (selectedMinutes < parsed.start || selectedMinutes >= parsed.end) {
-                    alert(`عذراً، الوقت المختار خارج ساعات العمل (${hoursText}). يرجى اختيار وقت آخر ضمن ساعات العمل.`);
-                    return;
-                }
-            }
+        // === التحقق من الاستثناءات ومواعيد عمل المركز والخدمة ===
+        if (hasConfiguredLocations && activeLocations.length === 0) {
+            alert('عذراً، المركز غير متاح للحجز حالياً.');
+            return;
+        }
+        const checkDay = resolveEffectiveShifts({
+            location: currentSelectedLocation,
+            workingHours: settings.workingHours,
+            exceptions: scheduleExceptions,
+            service: selectedService,
+            date,
+            channel: bookingChannel,
+        });
+        if (checkDay.isClosed) {
+            alert(checkDay.reason || 'عذراً، لا تتوفر مواعيد حجز في هذا اليوم.');
+            return;
+        }
+        if (time && !checkDay.slots.some(s => s.trim() === time.trim())) {
+            alert('عذراً، الوقت المختار خارج ساعات العمل أو مواعيد إتاحة هذه الخدمة.');
+            return;
         }
 
         const isSameEditedBooking = (b: Booking) =>
@@ -1471,7 +1413,10 @@ const BookingModal = ({
                 paymentStatus: 'pending',
                 locationId: currentSelectedLocation?.id || initialData?.locationId,
                 locationName: currentSelectedLocation?.name || initialData?.locationName,
-                locationAddress: currentSelectedLocation?.address || initialData?.locationAddress,
+                locationAddress:
+                    currentSelectedLocation?.address ||
+                    (settings.addresses || []).map(a => a.trim()).filter(Boolean)[0] ||
+                    initialData?.locationAddress,
                 locationGovernorate: currentSelectedLocation?.governorate || initialData?.locationGovernorate,
                 locationCity: currentSelectedLocation?.city || initialData?.locationCity
             });
@@ -1519,7 +1464,10 @@ const BookingModal = ({
             paymentStatus: status,
             locationId: currentSelectedLocation?.id || initialData?.locationId,
             locationName: currentSelectedLocation?.name || initialData?.locationName,
-            locationAddress: currentSelectedLocation?.address || initialData?.locationAddress,
+            locationAddress:
+                currentSelectedLocation?.address ||
+                (settings.addresses || []).map(a => a.trim()).filter(Boolean)[0] ||
+                initialData?.locationAddress,
             locationGovernorate: currentSelectedLocation?.governorate || initialData?.locationGovernorate,
             locationCity: currentSelectedLocation?.city || initialData?.locationCity,
             instapay: method === 'instapay' && !initialData ? {
@@ -1540,8 +1488,95 @@ const BookingModal = ({
     const renderFormStep = () => {
         const modalFieldClass = "w-full bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-3.5 text-[#172B3A] focus:bg-white focus:ring-2 focus:ring-[#25B8C7]/25 focus:border-[#087F8C] outline-hidden transition-all font-bold";
         const modalLabelClass = "text-xs font-bold text-[#718394] mr-1 block";
+        const displayClinicAddress = currentSelectedLocation
+            ? formatLocationFullAddress(currentSelectedLocation)
+            : (settings.addresses || []).map(a => a.trim()).filter(Boolean)[0] ||
+              initialData?.locationAddress ||
+              '';
+        const liveLocationSchedule = currentSelectedLocation
+            ? formatFooterLocationSchedule(currentSelectedLocation, 'ar')
+            : null;
+        const displayWeekdayHours = (settings.workingHours?.weekdays || '').trim();
+        const displayFridayHours = (settings.workingHours?.friday || '').trim();
+        const hasDisplayHours = liveLocationSchedule
+            ? liveLocationSchedule.scheduleRows.length > 0 || Boolean(liveLocationSchedule.closedDaysText)
+            : Boolean(displayWeekdayHours || displayFridayHours);
         return (
         <form onSubmit={handleNextStep} className="space-y-4">
+            {activeLocations.length > 1 && (
+                <div className="space-y-1.5">
+                    <label className={modalLabelClass}>مكان العمل *</label>
+                    <select
+                        value={currentSelectedLocation?.id || ''}
+                        onChange={e => {
+                            const nextLocId = e.target.value;
+                            setSelectedLocationId(nextLocId);
+                            const nextLoc = activeLocations.find(l => l.id === nextLocId) || null;
+                            if (currentSelectedDoctor) {
+                                const nextDates = (currentSelectedDoctor.availableDates || [])
+                                    .filter(d => {
+                                        if (canEditSameDay ? d < todayStr : d <= todayStr) return false;
+                                        return !resolveClinicShiftsForDate(
+                                            nextLoc,
+                                            settings.workingHours,
+                                            scheduleExceptions,
+                                            d
+                                        ).isClosed;
+                                    })
+                                    .filter(d => d === initialData?.date || !isDayFull(bookings, currentSelectedDoctor.id, d, currentSelectedDoctor.maxPatients, editingId));
+                                if (initialData?.date && !nextDates.includes(initialData.date)) {
+                                    nextDates.push(initialData.date);
+                                }
+                                nextDates.sort();
+                                setDate(resolveBookingDate(date, nextDates));
+                            }
+                            setTime('');
+                        }}
+                        className={modalFieldClass}
+                    >
+                        {activeLocations.map(loc => (
+                            <option key={loc.id} value={loc.id}>
+                                {loc.name} — {formatLocationFullAddress(loc)}
+                            </option>
+                        ))}
+                    </select>
+                </div>
+            )}
+            {(displayClinicAddress || hasDisplayHours) && (
+                <div className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-2xl p-3.5 space-y-1.5 text-xs">
+                    {displayClinicAddress && (
+                        <div className="flex items-start gap-2 font-bold text-[#172B3A]">
+                            <MapPin size={15} className="text-[#087F8C] shrink-0 mt-0.5" />
+                            <span>{displayClinicAddress}</span>
+                        </div>
+                    )}
+                    {hasDisplayHours && (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#718394] font-semibold">
+                            <span className="inline-flex items-center gap-1.5 text-[#172B3A] font-bold">
+                                <Clock size={14} className="text-[#087F8C]" />
+                                مواعيد العمل:
+                            </span>
+                            {liveLocationSchedule ? (
+                                <>
+                                    {liveLocationSchedule.scheduleRows.map((row, idx) => (
+                                        <span key={idx} className="fv-num">
+                                            {row.daysLabel}: {row.hoursText}
+                                        </span>
+                                    ))}
+                                    {liveLocationSchedule.closedDaysText && (
+                                        <span>الإجازة: {liveLocationSchedule.closedDaysText}</span>
+                                    )}
+                                </>
+                            ) : (
+                                <>
+                                    {displayWeekdayHours && <span className="fv-num">السبت - الخميس: {displayWeekdayHours}</span>}
+                                    {displayFridayHours && <span className="fv-num">الجمعة: {displayFridayHours}</span>}
+                                </>
+                            )}
+                        </div>
+                    )}
+                </div>
+            )}
             {selectedOffer && !initialData && (
                 <div className="bg-[#EBF8FA] border border-[#25B8C7]/40 rounded-2xl p-4 flex items-center justify-between gap-3">
                     <div>
@@ -1559,84 +1594,22 @@ const BookingModal = ({
                     </div>
                 </div>
             )}
-            {hasConfiguredLocations && (
-                <div className="space-y-2.5">
-                    <div className="space-y-1.5">
-                        <label className={modalLabelClass}>1. الفرع (مكان تقديم الخدمة) *</label>
-                        {doctor && currentDoctorAssignedBranches.length > 0 && !initialData && (
-                            <p className="text-[11px] font-bold text-[#087F8C] mr-1">
-                                فروع عمل {doctor.name}: {currentDoctorAssignedBranches.map(b => b.name).join(' • ')}
-                            </p>
-                        )}
-                        {activeLocations.length > 0 ? (
-                            <select
-                                value={selectedLocationId}
-                                onChange={e => handleBranchChange(e.target.value)}
-                                className={modalFieldClass}
-                            >
-                                <option value="" disabled>-- اختر الفرع أولاً --</option>
-                                {activeLocations.map(loc => (
-                                    <option key={loc.id} value={loc.id}>{loc.name}</option>
-                                ))}
-                            </select>
-                        ) : (
-                            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs font-bold text-amber-800">
-                                لا توجد أماكن تقديم خدمة متاحة للحجز حالياً.
-                            </div>
-                        )}
-                    </div>
-                    {currentSelectedLocation ? (
-                        <div className="bg-[#F5FAFC] border border-[#25B8C7]/35 rounded-2xl p-3.5 space-y-1.5 text-xs">
-                            <div className="font-bold text-[#172B3A] flex items-center gap-1.5">
-                                <MapPin size={14} className="text-[#087F8C] shrink-0" />
-                                <span>{currentSelectedLocation.name} — {formatLocationFullAddress(currentSelectedLocation)}</span>
-                            </div>
-                            {currentSelectedLocation.phone && (
-                                <div className="text-[11px] font-bold text-[#718394] flex items-center gap-1.5 fv-num">
-                                    <Phone size={12} className="text-[#087F8C] shrink-0" />
-                                    <span dir="ltr">{currentSelectedLocation.phone}</span>
-                                </div>
-                            )}
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                                {formatLocationWeeklySummary(currentSelectedLocation).openDays.map(d => (
-                                    <span key={d.key} className="bg-white border border-[#DFEAF0] px-2 py-0.5 rounded-lg text-[10px] font-bold text-[#087F8C] fv-num">
-                                        {d.dayLabel}: {d.shiftsText}
-                                    </span>
-                                ))}
-                            </div>
-                        </div>
-                    ) : initialData?.locationName && (
-                        <div className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-3 text-xs font-bold text-[#718394]">
-                            المكان السابق للحجز: {initialData.locationName}{initialData.locationAddress ? ` — ${initialData.locationAddress}` : ''}
-                        </div>
-                    )}
-                </div>
-            )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5 md:col-span-2">
-                    <label className={modalLabelClass}>{hasConfiguredLocations ? '2. الطبيب *' : 'الطبيب *'}</label>
+                    <label className={modalLabelClass}>الطبيب *</label>
                     <select
                         value={selectedDoctorId}
                         onChange={e => setSelectedDoctorId(Number(e.target.value))}
-                        disabled={hasConfiguredLocations && activeLocations.length > 0 && !selectedLocationId}
                         className={`${modalFieldClass} disabled:opacity-60`}
                     >
                         <option value={0} disabled>
-                            {hasConfiguredLocations && activeLocations.length > 0 && !selectedLocationId
-                                ? '-- اختر الفرع أولاً لعرض الأطباء --'
-                                : branchFilteredDoctors.length === 0
-                                    ? 'لا يوجد أطباء متاحون في هذا الفرع حالياً'
-                                    : '-- اختر الطبيب --'}
+                            {branchFilteredDoctors.length === 0
+                                ? 'لا يوجد أطباء متاحون حالياً'
+                                : '-- اختر الطبيب --'}
                         </option>
-                        {branchFilteredDoctors.map(d => {
-                            const branchFee = currentSelectedLocation
-                                ? isDoctorAssignedToBranch(getDocUuid(d), currentSelectedLocation.id, realtimeAssignments).assignment?.customFee
-                                : null;
-                            const shownFee = branchFee !== undefined && branchFee !== null ? Number(branchFee) : d.fee;
-                            return (
-                                <option key={d.id} value={d.id}>{d.name} - {shownFee} ج.م</option>
-                            );
-                        })}
+                        {branchFilteredDoctors.map(d => (
+                            <option key={d.id} value={d.id}>{d.name} - {d.fee} ج.م</option>
+                        ))}
                     </select>
                 </div>
             </div>
@@ -1704,18 +1677,26 @@ const BookingModal = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                     <label className={modalLabelClass}>الخدمة</label>
-                    <select value={service} onChange={e => setService(e.target.value)} className={modalFieldClass}>
-                        {services.map(s => <option key={s.id} value={s.title}>{s.title} - {s.price} ج.م</option>)}
+                    <select value={service} onChange={e => { setService(e.target.value); setTime(''); }} className={modalFieldClass}>
+                        {selectableServices.map(s => <option key={s.id} value={s.title}>{s.title} - {s.price} ج.م</option>)}
+                        {selectableServices.length === 0 && <option value="" disabled>لا توجد خدمات متاحة للحجز حالياً</option>}
                     </select>
                     {servicePrice > 0 && (
                         <p className="text-xs text-[#087F8C] font-bold mt-1 fv-num">سعر الخدمة: {servicePrice} ج.م</p>
+                    )}
+                    {effectiveBookingDay?.isClosed && effectiveBookingDay.reason && (
+                        <p className="text-[11px] text-amber-700 font-bold mt-1">{effectiveBookingDay.reason}</p>
                     )}
                 </div>
                 <div className="space-y-1.5">
                     <label className={modalLabelClass}>التاريخ</label>
                     {currentSelectedDoctor && filteredAvailableDates.length > 0 ? (
-                        <select value={date} onChange={e => setDate(e.target.value)} className={modalFieldClass}>
+                        <select value={date} onChange={e => { setDate(e.target.value); setTime(''); }} className={modalFieldClass}>
                             {filteredAvailableDates.map(d => <option key={d} value={d}>{arabicWeekday(d)} - {d}</option>)}
+                        </select>
+                    ) : currentSelectedDoctor ? (
+                        <select value="" disabled className={`${modalFieldClass} disabled:opacity-60`}>
+                            <option value="">لا توجد أيام عمل متاحة في هذا المكان</option>
                         </select>
                     ) : (
                         <input type="date" value={date} min={canEditSameDay ? todayStr : tomorrowStr} disabled={!!currentSelectedDoctor} onChange={e => setDate(e.target.value)} className={modalFieldClass} />
@@ -2605,9 +2586,9 @@ const AiAssistant = ({ language }: { language: 'ar' | 'en' }) => {
 const AdminPanel = ({ 
   doctors, setDoctors, users, setUsers, currentUser, currentUserUuid, allBookings, setBookings, operations, setOperations,
   onCancelBooking, onConfirmBooking, onEditBooking, onDeleteBooking, onCreateStaffBooking, onSendReminder,
-  complaints, setComplaints, heroImages, setHeroImages, partners, setPartners, settings, setSettings, services, setServices, t, handleWhatsAppReminder, handleSmsReminder, onOffersChanged, onVideosChanged, onDoctorsChanged, onRefresh, onNotify
+  complaints, setComplaints, heroImages, setHeroImages, partners, setPartners, settings, setSettings, services, setServices, scheduleExceptions = [], t, handleWhatsAppReminder, handleSmsReminder, onOffersChanged, onVideosChanged, onDoctorsChanged, onRefresh, onNotify
 }: { 
-  doctors: Doctor[], setDoctors: React.Dispatch<React.SetStateAction<Doctor[]>>, users: User[], setUsers: React.Dispatch<React.SetStateAction<User[]>>, currentUser: User, currentUserUuid?: string, allBookings: Booking[], setBookings: React.Dispatch<React.SetStateAction<Booking[]>>, operations: Operation[], setOperations: React.Dispatch<React.SetStateAction<Operation[]>>,  onCancelBooking: (id: number) => void, onConfirmBooking: (id: number) => void, onEditBooking: (booking: Booking) => void, onDeleteBooking: (id: number) => void, onCreateStaffBooking: (payload: StaffBookingSubmitPayload) => Promise<void>, onSendReminder: (id: number, itemType: 'booking' | 'operation' | 'followup', dbId?: string, contactMethod?: 'sms' | 'whatsapp') => void, complaints: Complaint[], setComplaints: React.Dispatch<React.SetStateAction<Complaint[]>>, heroImages: HeroImage[], setHeroImages: React.Dispatch<React.SetStateAction<HeroImage[]>>, partners: Partner[], setPartners: React.Dispatch<React.SetStateAction<Partner[]>>, settings: AppSettings, setSettings: React.Dispatch<React.SetStateAction<AppSettings>>, services: ServiceItem[], setServices: React.Dispatch<React.SetStateAction<ServiceItem[]>>, t: any, handleWhatsAppReminder: (rem: any) => void, handleSmsReminder: (rem: any) => void, onOffersChanged?: () => void, onVideosChanged?: () => void, onDoctorsChanged?: () => Promise<void> | void, onRefresh?: () => Promise<void> | void, onNotify?: (title: string, message: string, type: 'success' | 'warning' | 'info') => void
+  doctors: Doctor[], setDoctors: React.Dispatch<React.SetStateAction<Doctor[]>>, users: User[], setUsers: React.Dispatch<React.SetStateAction<User[]>>, currentUser: User, currentUserUuid?: string, allBookings: Booking[], setBookings: React.Dispatch<React.SetStateAction<Booking[]>>, operations: Operation[], setOperations: React.Dispatch<React.SetStateAction<Operation[]>>,  onCancelBooking: (id: number) => void, onConfirmBooking: (id: number) => void, onEditBooking: (booking: Booking) => void, onDeleteBooking: (id: number) => void, onCreateStaffBooking: (payload: StaffBookingSubmitPayload) => Promise<void>, onSendReminder: (id: number, itemType: 'booking' | 'operation' | 'followup', dbId?: string, contactMethod?: 'sms' | 'whatsapp') => void, complaints: Complaint[], setComplaints: React.Dispatch<React.SetStateAction<Complaint[]>>, heroImages: HeroImage[], setHeroImages: React.Dispatch<React.SetStateAction<HeroImage[]>>, partners: Partner[], setPartners: React.Dispatch<React.SetStateAction<Partner[]>>, settings: AppSettings, setSettings: React.Dispatch<React.SetStateAction<AppSettings>>, services: ServiceItem[], setServices: React.Dispatch<React.SetStateAction<ServiceItem[]>>, scheduleExceptions?: ScheduleException[], t: any, handleWhatsAppReminder: (rem: any) => void, handleSmsReminder: (rem: any) => void, onOffersChanged?: () => void, onVideosChanged?: () => void, onDoctorsChanged?: () => Promise<void> | void, onRefresh?: () => Promise<void> | void, onNotify?: (title: string, message: string, type: 'success' | 'warning' | 'info') => void
 }) => {
   // Access realtime data for Supabase operations
   const { data: realtimeData, isLoading: realtimeLoading, refresh: refreshPanelRealtime } = useRealtimeSync({ enabled: true });
@@ -2617,105 +2598,32 @@ const AdminPanel = ({
   
   const [activeTab, setActiveTab] = useState<DashboardSection>('overview');
 
-  // Multi-branch context built directly on existing clinic_locations
+  // Single-branch clinic context built directly on existing clinic_locations
   const allBranches = useMemo(
     () => (realtimeData.locations || []).map(rowToClinicLocation),
     [realtimeData.locations],
   );
+  const mainLocation = useMemo(
+    () => resolveMainBranch(allBranches) || allBranches[0] || null,
+    [allBranches],
+  );
   const accessibleBranches = useMemo(
-    () => getAccessibleBranches(allBranches, currentUser),
-    [allBranches, currentUser],
-  );
-  const [selectedBranchId, setSelectedBranchId] = useState<BranchFilterValue>(() =>
-    resolveInitialBranchSelection(allBranches, currentUser),
-  );
-  useEffect(() => {
-    if (allBranches.length === 0) return;
-    if (selectedBranchId !== 'all' && !canAccessBranch(currentUser, selectedBranchId)) {
-      setSelectedBranchId(resolveInitialBranchSelection(allBranches, currentUser));
-    } else if (
-      selectedBranchId === 'all' &&
-      currentUser.role !== 'admin' &&
-      currentUser.branchScope === 'assigned' &&
-      (currentUser.assignedBranchIds || []).length > 0
-    ) {
-      setSelectedBranchId(resolveInitialBranchSelection(allBranches, currentUser));
-    }
-  }, [allBranches, currentUser, selectedBranchId]);
-
-  const branchDoctorAssignments = useMemo<DoctorBranchAssignment[]>(
-    () => mapDoctorBranchAssignmentRows(realtimeData.doctorBranchAssignments || []),
-    [realtimeData.doctorBranchAssignments],
-  );
-
-  const branchStaffAssignments = useMemo<StaffBranchAssignment[]>(
     () =>
-      (realtimeData.staffBranchAssignments || []).map((r: any) => ({
-        id: String(r.id),
-        userId: String(r.user_id),
-        branchId: String(r.branch_id),
-        isPrimary: r.is_primary === true,
-        isBranchManager: r.is_branch_manager === true,
-        createdAt: r.created_at ? String(r.created_at) : undefined,
-      })),
-    [realtimeData.staffBranchAssignments],
+      [...allBranches].sort((a, b) => {
+        if (Boolean(a.isMain) !== Boolean(b.isMain)) return a.isMain ? -1 : 1;
+        return (a.displayOrder || 999) - (b.displayOrder || 999);
+      }),
+    [allBranches],
   );
-
-  const canManageDoctorBranch = (branchId: string) =>
-    canManageBranchDoctors(currentUser, branchId, branchStaffAssignments, currentUserUuid);
-
-  const allowedManagerBranchIds = useMemo(() => {
-    const canAll = canManageBranchDoctors(currentUser, null, branchStaffAssignments, currentUserUuid);
-    if (canAll) return null;
-    return allBranches
-      .filter((b) => canManageBranchDoctors(currentUser, b.id, branchStaffAssignments, currentUserUuid))
-      .map((b) => b.id);
-  }, [allBranches, currentUser, branchStaffAssignments, currentUserUuid]);
-
-  const branchServiceAssignments = useMemo<ServiceBranchAssignment[]>(
-    () =>
-      (realtimeData.serviceBranchAssignments || []).map((r: any) => ({
-        id: String(r.id),
-        serviceId: String(r.service_id),
-        branchId: String(r.branch_id),
-        isAvailable: r.is_available !== false,
-        customPrice: r.custom_price !== null && r.custom_price !== undefined ? Number(r.custom_price) : null,
-        createdAt: r.created_at ? String(r.created_at) : undefined,
-      })),
-    [realtimeData.serviceBranchAssignments],
-  );
-
-  const activeBranchForNewRecord = useMemo(() => {
-    if (selectedBranchId && selectedBranchId !== 'all') {
-      return allBranches.find((b) => b.id === selectedBranchId) || null;
-    }
-    return resolveMainBranch(accessibleBranches);
-  }, [selectedBranchId, allBranches, accessibleBranches]);
-
-  const scopedBookings = useMemo<Booking[]>(() => {
-    if (allBranches.length === 0) return allBookings;
-    const byScope = filterRowsByBranchScope<Booking>(allBookings, currentUser, recordBranchIdOf);
-    if (!selectedBranchId || selectedBranchId === 'all') return byScope;
-    return byScope.filter((b) => recordBranchIdOf(b) === selectedBranchId);
-  }, [allBookings, allBranches.length, currentUser, selectedBranchId]);
-
-  const scopedOperations = useMemo<Operation[]>(() => {
-    if (allBranches.length === 0) return operations;
-    const byScope = filterRowsByBranchScope<Operation>(operations, currentUser, recordBranchIdOf);
-    if (!selectedBranchId || selectedBranchId === 'all') return byScope;
-    return byScope.filter((o) => recordBranchIdOf(o) === selectedBranchId);
-  }, [operations, allBranches.length, currentUser, selectedBranchId]);
-
-  const isSpecificBranchSelected =
-    allBranches.length > 0 && Boolean(selectedBranchId && selectedBranchId !== 'all');
-
-  const scopedRawBookings = useMemo(() => {
-    if (allBranches.length === 0) return realtimeData.bookings;
-    const byScope = filterRowsByBranchScope(realtimeData.bookings, currentUser, recordBranchIdOf);
-    if (!isSpecificBranchSelected) return byScope;
-    return byScope.filter((b) => recordBranchIdOf(b) === selectedBranchId);
-  }, [realtimeData.bookings, allBranches.length, currentUser, isSpecificBranchSelected, selectedBranchId]);
-
+  const selectedBranchId: BranchFilterValue = 'all';
+  const branchDoctorAssignments = useMemo<DoctorBranchAssignment[]>(() => [], []);
+  const branchStaffAssignments = useMemo<StaffBranchAssignment[]>(() => [], []);
+  const branchServiceAssignments = useMemo<ServiceBranchAssignment[]>(() => [], []);
+  const activeBranchForNewRecord = mainLocation;
+  const scopedBookings = allBookings;
+  const scopedOperations = operations;
+  const isSpecificBranchSelected = false;
+  const scopedRawBookings = realtimeData.bookings;
   const scopedBookingUuidSet = useMemo(() => {
     const set = new Set<string>();
     for (const b of scopedBookings) {
@@ -2726,17 +2634,14 @@ const AdminPanel = ({
     }
     return set;
   }, [scopedBookings, scopedRawBookings]);
-
   const scopedBookingNumericIdSet = useMemo(
     () => new Set(scopedBookings.map((b) => b.id)),
     [scopedBookings],
   );
-
   const scopedOperationNumericIdSet = useMemo(
     () => new Set(scopedOperations.map((o) => o.id)),
     [scopedOperations],
   );
-
   const scopedPatientIdSet = useMemo(() => {
     const set = new Set<string>();
     for (const b of scopedBookings) {
@@ -2747,70 +2652,12 @@ const AdminPanel = ({
     }
     return set;
   }, [scopedBookings, scopedOperations]);
-
-  const scopedDoctors = useMemo<Doctor[]>(() => {
-    if (!isSpecificBranchSelected) return doctors;
-    const assignedDoctorUuids = new Set(
-      branchDoctorAssignments
-        .filter((a) => a.branchId === selectedBranchId)
-        .map((a) => a.doctorId),
-    );
-    return doctors.filter((doc) => {
-      const dbDoc = (realtimeData.doctors || []).find(
-        (d: any) =>
-          (doc.dbId && d.id === doc.dbId) ||
-          (d.id && parseInt(String(d.id).slice(-8), 16) === doc.id) ||
-          d.name === doc.name,
-      );
-      return Boolean(dbDoc && assignedDoctorUuids.has(String(dbDoc.id)));
-    });
-  }, [isSpecificBranchSelected, doctors, branchDoctorAssignments, selectedBranchId, realtimeData.doctors]);
-
-  const scopedServices = useMemo<ServiceItem[]>(() => {
-    if (!isSpecificBranchSelected) return services;
-    const assignedServiceUuids = new Set(
-      branchServiceAssignments
-        .filter((a) => a.branchId === selectedBranchId)
-        .map((a) => a.serviceId),
-    );
-    return services.filter((srv) => {
-      const srvUuid =
-        (srv as any).dbId ||
-        (realtimeData.services || []).find(
-          (s: any) => s.id && parseInt(String(s.id).slice(-8), 16) === srv.id,
-        )?.id;
-      return Boolean(srvUuid && assignedServiceUuids.has(String(srvUuid)));
-    });
-  }, [isSpecificBranchSelected, services, branchServiceAssignments, selectedBranchId, realtimeData.services]);
-
-  const scopedPartners = useMemo<Partner[]>(() => {
-    if (!isSpecificBranchSelected) return partners;
-    return partners.filter((p) => p.branchId === selectedBranchId);
-  }, [isSpecificBranchSelected, partners, selectedBranchId]);
-
-  const scopedComplaints = useMemo<Complaint[]>(() => {
-    if (!isSpecificBranchSelected) return complaints;
-    return complaints.filter((c) => recordBranchIdOf(c) === selectedBranchId);
-  }, [isSpecificBranchSelected, complaints, selectedBranchId]);
-
-  const scopedStaffCount = useMemo(() => {
-    if (!isSpecificBranchSelected) return users.length;
-    const assignedIds = new Set(
-      branchStaffAssignments
-        .filter((a) => a.branchId === selectedBranchId)
-        .map((a) => a.userId),
-    );
-    return assignedIds.size;
-  }, [isSpecificBranchSelected, users.length, branchStaffAssignments, selectedBranchId]);
-
-  const scopedPaymentsRaw = useMemo(() => {
-    if (!isSpecificBranchSelected) return realtimeData.payments || [];
-    return (realtimeData.payments || []).filter((p: any) => {
-      const bid = recordBranchIdOf(p);
-      if (bid) return bid === selectedBranchId;
-      return Boolean(p?.booking_id && scopedBookingUuidSet.has(String(p.booking_id)));
-    });
-  }, [isSpecificBranchSelected, realtimeData.payments, selectedBranchId, scopedBookingUuidSet]);
+  const scopedDoctors = doctors;
+  const scopedServices = services;
+  const scopedPartners = partners;
+  const scopedComplaints = complaints;
+  const scopedStaffCount = users.length;
+  const scopedPaymentsRaw = realtimeData.payments || [];
 
   const sidebarUserKey = currentUserUuid || currentUser?.name || '';
   const sidebarActivityData = useMemo(
@@ -2889,36 +2736,7 @@ const AdminPanel = ({
   const [contactDoctorFilter, setContactDoctorFilter] = useState('');
   const [contactDateFrom, setContactDateFrom] = useState('');
   const [contactDateTo, setContactDateTo] = useState('');
-  const scopedContactLogs = useMemo(() => {
-    if (!isSpecificBranchSelected) return contactLogs;
-    return contactLogs.filter((l: any) => {
-      const bid = recordBranchIdOf(l);
-      if (bid) return bid === selectedBranchId;
-      if (l.item_type === 'booking') {
-        return scopedBookingNumericIdSet.has(Number(l.item_id)) || scopedBookingUuidSet.has(String(l.item_id));
-      }
-      if (l.item_type === 'operation') {
-        return scopedOperationNumericIdSet.has(Number(l.item_id));
-      }
-      if (l.item_type === 'followup') {
-        const fu = (realtimeData.emrFollowups || []).find((f: any) => String(f.id) === String(l.item_id));
-        if (!fu) return false;
-        const fuBid = recordBranchIdOf(fu);
-        if (fuBid) return fuBid === selectedBranchId;
-        return Boolean(fu.patient_id && scopedPatientIdSet.has(String(fu.patient_id)));
-      }
-      return false;
-    });
-  }, [
-    isSpecificBranchSelected,
-    contactLogs,
-    selectedBranchId,
-    scopedBookingNumericIdSet,
-    scopedBookingUuidSet,
-    scopedOperationNumericIdSet,
-    scopedPatientIdSet,
-    realtimeData.emrFollowups,
-  ]);
+  const scopedContactLogs = contactLogs;
   const contactStaffOptions = [...new Set(scopedContactLogs.map(l => l.staff_name).filter(Boolean))].sort() as string[];
   const contactDoctorOptions = [...new Set(scopedContactLogs.map(l => l.doctor_name).filter(Boolean))].sort() as string[];
   const filteredContactLogs = scopedContactLogs.filter(l => {
@@ -2929,12 +2747,36 @@ const AdminPanel = ({
   const [newDoctor, setNewDoctor] = useState({ name: '', specialty: '', image: '', maxPatients: 10, fee: 150, availableDates: [] as string[], patientsPerHour: 4, topSpecialtiesStr: '', experience: 10, education: '', followUpExamCount: 2, followUpSurgeryCount: 3, facebookUrl: '', youtubeUrl: '', tiktokUrl: '', websiteUrl: '', instagramUrl: '', xUrl: '' });
   const [dateInput, setDateInput] = useState('');
   const [editingDoctorId, setEditingDoctorId] = useState<number | null>(null);
-  const [doctorBranchDrafts, setDoctorBranchDrafts] = useState<DoctorBranchAssignmentDraft[]>([]);
   const [newUser, setNewUser] = useState({ name: '', username: '', password: '', role: 'staff' as 'admin' | 'staff', permissions: [] as string[] });
   const [editingUserId, setEditingUserId] = useState<number | null>(null);
   const [newHeroImageUrl, setNewHeroImageUrl] = useState('');
   const [newPartner, setNewPartner] = useState({ name: '', logo: '', description: '', branchId: '' });
-  const [newService, setNewService] = useState({ title: '', description: '', iconName: 'Eye', color: 'text-blue-600', price: 200, branchId: '' });
+  const [newService, setNewService] = useState<{
+    title: string;
+    description: string;
+    iconName: string;
+    color: string;
+    price: number;
+    branchId: string;
+    availability: ServiceAvailabilityConfig;
+  }>({
+    title: '',
+    description: '',
+    iconName: 'Eye',
+    color: 'text-blue-600',
+    price: 200,
+    branchId: '',
+    availability: {
+      isActive: true,
+      isPubliclyBookable: true,
+      isStaffBookable: true,
+      availableFrom: null,
+      availableUntil: null,
+      useCustomSchedule: false,
+      weeklySchedule: null,
+      unavailableMessage: '',
+    },
+  });
   const [editingServiceId, setEditingServiceId] = useState<number | null>(null);
   const [newOp, setNewOp] = useState<Omit<Operation, 'id' | 'reminderSent' | 'status'>>({ patientId: undefined, patientName: '', patientPhone: '', patientPhone2: '', patientEmail: '', patientAge: undefined, doctorName: '', surgeryType: '', eyeSide: undefined, date: '', cost: 0, notes: '', contractingCompanyId: undefined });
   const [editingOpId, setEditingOpId] = useState<number | null>(null);
@@ -2982,10 +2824,7 @@ const AdminPanel = ({
   const [patientModalMode, setPatientModalMode] = useState<'list' | 'profile'>('list');
   const [selectedPatientForProfile, setSelectedPatientForProfile] = useState<PatientRecord | null>(null);
   const [contractingList, setContractingList] = useState<ContractingCompany[]>([]);
-  const scopedContractingList = useMemo<ContractingCompany[]>(() => {
-    if (!isSpecificBranchSelected) return contractingList;
-    return contractingList.filter((c) => recordBranchIdOf(c) === selectedBranchId);
-  }, [isSpecificBranchSelected, contractingList, selectedBranchId]);
+  const scopedContractingList = contractingList;
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   
   const [analyticsStart, setAnalyticsStart] = useState('');
@@ -3093,45 +2932,6 @@ const AdminPanel = ({
       return () => window.removeEventListener(CONTRACTING_CHANGED_EVENT, load);
   }, []);
 
-  const applyBranchContactToInputs = useCallback(
-    (branchId: string, draftsOverride?: Record<string, BranchContactSettingsData>) => {
-      if (!branchId) {
-        setPhonesInput(settings.phones.join('\n'));
-        setAddressesInput(settings.addresses.join('\n'));
-        setTempSettings(prev => ({
-          ...prev,
-          whatsappNumber: settings.whatsappNumber,
-          facebookUrl: settings.facebookUrl,
-          mapLocationUrl: settings.mapLocationUrl,
-        }));
-        return;
-      }
-      const drafts = draftsOverride ?? branchContactDrafts;
-      const draft = drafts[branchId];
-      const loc = accessibleBranches.find(b => b.id === branchId);
-      const source: BranchContactSettingsData = draft
-        ? draft
-        : loc
-          ? extractBranchContactSettings(loc)
-          : { phones: [], addresses: [], whatsappNumber: '', facebookUrl: '', mapLocationUrl: '' };
-      setPhonesInput(source.phones.join('\n'));
-      setAddressesInput(source.addresses.join('\n'));
-      setTempSettings(prev => ({
-        ...prev,
-        whatsappNumber: source.whatsappNumber,
-        facebookUrl: source.facebookUrl,
-        mapLocationUrl: source.mapLocationUrl,
-      }));
-    },
-    [accessibleBranches, branchContactDrafts, settings],
-  );
-
-  const handleSelectContactBranch = (nextBranchId: string) => {
-    setContactBranchId(nextBranchId);
-    setDirtyUnscopedContact(false);
-    applyBranchContactToInputs(nextBranchId);
-  };
-
   const updateContactField = (patch: {
     phonesText?: string;
     addressesText?: string;
@@ -3153,81 +2953,15 @@ const AdminPanel = ({
         ...(patch.mapLocationUrl !== undefined ? { mapLocationUrl: patch.mapLocationUrl } : {}),
       }));
     }
-    if (contactBranchId) {
-      setBranchContactDrafts(prev => {
-        const loc = accessibleBranches.find(b => b.id === contactBranchId);
-        const existing =
-          prev[contactBranchId] ||
-          (loc
-            ? extractBranchContactSettings(loc)
-            : { phones: [], addresses: [], whatsappNumber: '', facebookUrl: '', mapLocationUrl: '' });
-        const nextPhones =
-          patch.phonesText !== undefined
-            ? patch.phonesText.split('\n').map(p => p.trim()).filter(Boolean)
-            : existing.phones;
-        const nextAddresses =
-          patch.addressesText !== undefined
-            ? patch.addressesText.split('\n').map(a => a.trim()).filter(Boolean)
-            : existing.addresses;
-        return {
-          ...prev,
-          [contactBranchId]: {
-            phones: nextPhones,
-            addresses: nextAddresses,
-            whatsappNumber:
-              patch.whatsappNumber !== undefined ? patch.whatsappNumber : existing.whatsappNumber,
-            facebookUrl: patch.facebookUrl !== undefined ? patch.facebookUrl : existing.facebookUrl,
-            mapLocationUrl:
-              patch.mapLocationUrl !== undefined ? patch.mapLocationUrl : existing.mapLocationUrl,
-          },
-        };
-      });
-    } else if (accessibleBranches.length > 0) {
-      setDirtyUnscopedContact(true);
-    }
   };
-
-  useEffect(() => {
-    if (isSpecificBranchSelected && selectedBranchId !== contactBranchId) {
-      setContactBranchId(selectedBranchId);
-      setDirtyUnscopedContact(false);
-    } else if (contactBranchId && accessibleBranches.length > 0 && !accessibleBranches.some(b => b.id === contactBranchId)) {
-      setContactBranchId('');
-    }
-  }, [isSpecificBranchSelected, selectedBranchId, contactBranchId, accessibleBranches]);
-
-  useEffect(() => {
-    if (!contactBranchId) return;
-    if (branchContactDrafts[contactBranchId]) return;
-    const loc = accessibleBranches.find(b => b.id === contactBranchId);
-    if (!loc) return;
-    const data = extractBranchContactSettings(loc);
-    setPhonesInput(data.phones.join('\n'));
-    setAddressesInput(data.addresses.join('\n'));
-    setTempSettings(prev => ({
-      ...prev,
-      whatsappNumber: data.whatsappNumber,
-      facebookUrl: data.facebookUrl,
-      mapLocationUrl: data.mapLocationUrl,
-    }));
-  }, [contactBranchId, accessibleBranches, branchContactDrafts]);
 
   // Keep the settings form in step with the settings saved in the database (they can finish
   // loading after the dashboard opens), so saving never sends older values back.
   useEffect(() => {
-      if (contactBranchId) {
-        setTempSettings(prev => ({
-          ...settings,
-          whatsappNumber: prev.whatsappNumber,
-          facebookUrl: prev.facebookUrl,
-          mapLocationUrl: prev.mapLocationUrl,
-        }));
-        return;
-      }
       setTempSettings(settings);
       setPhonesInput(settings.phones.join('\n'));
       setAddressesInput(settings.addresses.join('\n'));
-  }, [settings, contactBranchId]);
+  }, [settings]);
 
 const handlePrint = (title: string, contentHtml: string) => {
   // Sanitize all HTML content to prevent XSS attacks
@@ -3448,85 +3182,27 @@ const handlePrint = (title: string, contentHtml: string) => {
 
   const handleAddDoctor = async () => {
     if (!newDoctor.name || !newDoctor.specialty) return;
-    const canEditAnyBranch =
-      allBranches.length > 0 && allBranches.some((b) => canManageDoctorBranch(b.id));
     if (editingDoctorId) {
       const prevDoc = doctors.find(d => d.id === editingDoctorId);
       if (prevDoc) {
         const updated: Doctor = { ...prevDoc, name: newDoctor.name, specialty: newDoctor.specialty, image: newDoctor.image || prevDoc.image, maxPatients: Number(newDoctor.maxPatients), fee: Number(newDoctor.fee), topSpecialties: newDoctor.topSpecialtiesStr.split(',').map(s => s.trim()).filter(Boolean), availableDates: newDoctor.availableDates, patientsPerHour: Number(newDoctor.patientsPerHour), experience: Number(newDoctor.experience), education: newDoctor.education, followUpExamCount: Number(newDoctor.followUpExamCount), followUpSurgeryCount: Number(newDoctor.followUpSurgeryCount), facebookUrl: newDoctor.facebookUrl.trim(), youtubeUrl: newDoctor.youtubeUrl.trim(), tiktokUrl: newDoctor.tiktokUrl.trim(), websiteUrl: newDoctor.websiteUrl.trim(), instagramUrl: newDoctor.instagramUrl.trim(), xUrl: newDoctor.xUrl.trim() };
         setDoctors(prev => prev.map(d => d.id === editingDoctorId ? updated : d));
-        const savedUuid = await saveDoctorToDb(updated, prevDoc.name);
-        if (savedUuid && canEditAnyBranch) {
-          try {
-            await setDoctorBranchAssignments({
-              doctorId: savedUuid,
-              assignments: doctorBranchDrafts,
-              allowedBranchIds: allowedManagerBranchIds,
-              actor: { userId: currentUserUuid, name: currentUser.name },
-            });
-            await handleRefreshAll();
-          } catch (err) {
-            console.error('Error saving doctor branch assignments:', err);
-            alert('تم حفظ بيانات الطبيب، لكن تعذر تحديث تعيينات الفروع. يرجى المحاولة مرة أخرى.');
-          }
-        }
+        await saveDoctorToDb(updated, prevDoc.name);
       }
       setEditingDoctorId(null);
       alert('تم تحديث بيانات الطبيب بنجاح');
     } else {
       const doctor: Doctor = { id: Date.now(), name: newDoctor.name, specialty: newDoctor.specialty, image: newDoctor.image || 'https://images.unsplash.com/photo-1612349317150-e413f6a5b16d?auto=format&fit=crop&q=80&w=400&h=400', maxPatients: Number(newDoctor.maxPatients), currentBookings: 0, fee: Number(newDoctor.fee), rating: 5.0, topSpecialties: newDoctor.topSpecialtiesStr.split(',').map(s => s.trim()).filter(Boolean), availableDates: newDoctor.availableDates, patientsPerHour: Number(newDoctor.patientsPerHour) || 4, experience: Number(newDoctor.experience), education: newDoctor.education, followUpExamCount: Number(newDoctor.followUpExamCount) || 2, followUpSurgeryCount: Number(newDoctor.followUpSurgeryCount) || 3, facebookUrl: newDoctor.facebookUrl.trim(), youtubeUrl: newDoctor.youtubeUrl.trim(), tiktokUrl: newDoctor.tiktokUrl.trim(), websiteUrl: newDoctor.websiteUrl.trim(), instagramUrl: newDoctor.instagramUrl.trim(), xUrl: newDoctor.xUrl.trim() };
       setDoctors(prev => [...prev, doctor]);
-      const savedUuid = await saveDoctorToDb(doctor);
-      if (savedUuid && canEditAnyBranch) {
-        const defaultDrafts =
-          doctorBranchDrafts.length > 0
-            ? doctorBranchDrafts
-            : (() => {
-                const mainBranch = resolveMainBranch(accessibleBranches);
-                return mainBranch
-                  ? [{ branchId: mainBranch.id, isPrimary: true, isActive: true, customFee: null, availableDates: [], weeklySchedule: null }]
-                  : [];
-              })();
-        if (defaultDrafts.length > 0) {
-          try {
-            await setDoctorBranchAssignments({
-              doctorId: savedUuid,
-              assignments: defaultDrafts,
-              allowedBranchIds: allowedManagerBranchIds,
-              actor: { userId: currentUserUuid, name: currentUser.name },
-            });
-            await handleRefreshAll();
-          } catch (err) {
-            console.error('Error saving new doctor branch assignments:', err);
-          }
-        }
-      }
+      await saveDoctorToDb(doctor);
       alert('تم إضافة الطبيب بنجاح');
     }
     setNewDoctor({ name: '', specialty: '', image: '', maxPatients: 10, fee: 150, availableDates: [], patientsPerHour: 4, topSpecialtiesStr: '', experience: 10, education: '', followUpExamCount: 2, followUpSurgeryCount: 3, facebookUrl: '', youtubeUrl: '', tiktokUrl: '', websiteUrl: '', instagramUrl: '', xUrl: '' });
-    setDoctorBranchDrafts([]);
   };
 
   const handleEditDoctorRequest = (doc: Doctor) => {
     setEditingDoctorId(doc.id);
     setNewDoctor({ name: doc.name, specialty: doc.specialty, image: doc.image, maxPatients: doc.maxPatients, fee: doc.fee, availableDates: doc.availableDates, patientsPerHour: doc.patientsPerHour, topSpecialtiesStr: doc.topSpecialties.join(', '), experience: doc.experience, education: doc.education, followUpExamCount: doc.followUpExamCount || 2, followUpSurgeryCount: doc.followUpSurgeryCount || 3, facebookUrl: doc.facebookUrl || '', youtubeUrl: doc.youtubeUrl || '', tiktokUrl: doc.tiktokUrl || '', websiteUrl: doc.websiteUrl || '', instagramUrl: doc.instagramUrl || '', xUrl: doc.xUrl || '' });
-    const dbDoc = findDbDoctor(doc.id, doc.name);
-    if (dbDoc?.id) {
-      setDoctorBranchDrafts(
-        branchDoctorAssignments
-          .filter((a) => a.doctorId === dbDoc.id)
-          .map((a) => ({
-            branchId: a.branchId,
-            isPrimary: a.isPrimary,
-            isActive: a.isActive !== false,
-            customFee: a.customFee ?? null,
-            availableDates: a.availableDates ? [...a.availableDates] : [],
-            weeklySchedule: a.weeklySchedule || null,
-          })),
-      );
-    } else {
-      setDoctorBranchDrafts([]);
-    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -3565,17 +3241,13 @@ const handlePrint = (title: string, contentHtml: string) => {
   
   const handleAddPartner = async () => {
     if (!newPartner.name) return;
-    if (accessibleBranches.length > 0 && !newPartner.branchId) {
-      toast.error('يرجى تحديد الفرع عند إضافة شريك نجاح');
-      return;
-    }
     const { data, error } = await supabase
       .from('partners')
       .insert({
         name: newPartner.name,
         description: newPartner.description,
         logo: newPartner.logo || 'https://images.unsplash.com/photo-1560179707-f14e90ef3623?auto=format&fit=crop&q=80&w=300&h=300',
-        ...(newPartner.branchId ? { branch_id: newPartner.branchId } : {}),
+        ...(mainLocation ? { branch_id: mainLocation.id } : {}),
       } as any)
       .select()
       .single();
@@ -3592,8 +3264,10 @@ const handlePrint = (title: string, contentHtml: string) => {
   
   const handleAddService = async () => { 
     if (!newService.title) return;
-    if (accessibleBranches.length > 0 && !newService.branchId) {
-      toast.error('يرجى تحديد الفرع عند إضافة الخدمة الطبية');
+
+    const availabilityCheck = validateServiceAvailability(newService.availability);
+    if (!availabilityCheck.ok) {
+      alert(availabilityCheck.message || 'يرجى مراجعة إعدادات إتاحة الخدمة ومواعيدها.');
       return;
     }
     
@@ -3604,11 +3278,10 @@ const handlePrint = (title: string, contentHtml: string) => {
         icon_name: newService.iconName || 'Eye',
         color: newService.color || 'text-blue-600',
         price: newService.price || 0,
+        ...serviceAvailabilityToDbPatch(newService.availability),
       };
       
-      let targetServiceUuid: string | null = null;
       if (editingServiceId) {
-        // Find the original UUID from realtime data
         const originalService = realtimeData.services.find((s: any) => 
           parseInt(s.id.slice(-8), 16) === editingServiceId
         );
@@ -3616,128 +3289,107 @@ const handlePrint = (title: string, contentHtml: string) => {
         if (originalService) {
           const { error } = await supabase
             .from('services')
-            .update(serviceData)
+            .update(serviceData as any)
             .eq('id', originalService.id);
             
           if (error) throw error;
-          targetServiceUuid = String(originalService.id);
+          await handleRefreshAll();
           alert('تم تحديث الخدمة بنجاح');
         } else {
-          // Fallback to local update
-          setServices(prev => prev.map(s => s.id === editingServiceId ? { ...newService, id: editingServiceId } : s));
+          setServices(prev => prev.map(s => s.id === editingServiceId ? { ...newService, ...newService.availability, id: editingServiceId } : s));
           alert('تم تحديث الخدمة بنجاح');
         }
         setEditingServiceId(null);
       } else {
-        const { data: insertedService, error } = await supabase
+        const { error } = await supabase
           .from('services')
-          .insert([serviceData])
-          .select('id')
-          .single();
+          .insert([serviceData as any]);
           
         if (error) throw error;
-        targetServiceUuid = insertedService?.id ? String(insertedService.id) : null;
+        await handleRefreshAll();
         alert('تم إضافة الخدمة بنجاح');
       }
-
-      if (targetServiceUuid && newService.branchId) {
-        try {
-          await assignServiceToBranch({
-            serviceId: targetServiceUuid,
-            branchId: newService.branchId,
-            actor: { userId: currentUserUuid, name: currentUser.name },
-          });
-        } catch (assignErr) {
-          console.error('Error linking service to branch:', assignErr);
-        }
-      }
       
-      setNewService({ title: '', description: '', iconName: 'Eye', color: 'text-blue-600', price: 200, branchId: '' });
+      setNewService({
+        title: '',
+        description: '',
+        iconName: 'Eye',
+        color: 'text-blue-600',
+        price: 200,
+        branchId: '',
+        availability: {
+          isActive: true,
+          isPubliclyBookable: true,
+          isStaffBookable: true,
+          availableFrom: null,
+          availableUntil: null,
+          useCustomSchedule: false,
+          weeklySchedule: null,
+          unavailableMessage: '',
+        },
+      });
     } catch (error: any) {
       console.error('Error saving service:', error);
       alert('حدث خطأ أثناء حفظ الخدمة. يرجى المحاولة مرة أخرى.');
     }
   };
 
+  const handleToggleServiceActive = async (service: ServiceItem) => {
+    const nextActive = service.isActive === false;
+    const originalService = realtimeData.services.find((s: any) =>
+      parseInt(String(s.id).slice(-8), 16) === service.id || s.id === service.dbId
+    );
+    try {
+      if (originalService) {
+        const { error } = await supabase
+          .from('services')
+          .update({ is_active: nextActive } as any)
+          .eq('id', originalService.id);
+        if (error) throw error;
+        await handleRefreshAll();
+      } else {
+        setServices(prev => prev.map(s => s.id === service.id ? { ...s, isActive: nextActive } : s));
+      }
+      toast.success(nextActive ? 'تم تفعيل الخدمة بنجاح' : 'تم إيقاف الخدمة مؤقتاً دون حذف بياناتها');
+    } catch {
+      toast.error('تعذر تحديث حالة الخدمة');
+    }
+  };
+
   const handleEditServiceClick = (service: ServiceItem) => {
     setEditingServiceId(service.id);
-    const originalService = realtimeData.services.find((s: any) => parseInt(s.id.slice(-8), 16) === service.id);
-    const existingBranchId = originalService
-      ? branchServiceAssignments.find((a) => a.serviceId === originalService.id)?.branchId || ''
-      : service.branchId || '';
-    setNewService({ ...service, description: service.description || '', branchId: existingBranchId });
+    setNewService({
+      title: service.title,
+      description: service.description || '',
+      iconName: service.iconName,
+      color: service.color,
+      price: service.price,
+      branchId: '',
+      availability: {
+        isActive: service.isActive !== false,
+        isPubliclyBookable: service.isPubliclyBookable !== false,
+        isStaffBookable: service.isStaffBookable !== false,
+        availableFrom: service.availableFrom || null,
+        availableUntil: service.availableUntil || null,
+        useCustomSchedule: Boolean(service.useCustomSchedule),
+        weeklySchedule: service.weeklySchedule || null,
+        unavailableMessage: service.unavailableMessage || '',
+      },
+    });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleSaveSettings = async () => {
-    if (
-      accessibleBranches.length > 0 &&
-      tempSettings.paymentMethods.some((m) => !m.branchId)
-    ) {
-      toast.error('يرجى تحديد الفرع لكل وسيلة دفع قبل الحفظ');
-      return;
-    }
-    if (accessibleBranches.length > 0 && !contactBranchId && dirtyUnscopedContact) {
-      toast.error('يرجى تحديد الفرع لأرقام الهواتف والعناوين وروابط التواصل والموقع قبل الحفظ');
-      return;
-    }
-
-    const actorInfo = { userId: currentUserUuid, name: currentUser.name };
-    const editedBranchIds = Object.keys(branchContactDrafts);
-    const mainBranch = resolveMainBranch(accessibleBranches);
-
-    if (editedBranchIds.length > 0) {
-      try {
-        for (const bid of editedBranchIds) {
-          const targetLoc = accessibleBranches.find((b) => b.id === bid);
-          if (!targetLoc) continue;
-          await saveBranchContactSettings(targetLoc, branchContactDrafts[bid], actorInfo);
-        }
-      } catch (err: any) {
-        console.error('Failed to save branch contact settings:', err);
-        toast.error(err?.message || 'تعذر حفظ بيانات التواصل للفرع المحدد');
-        return;
-      }
-    }
-
-    const shouldSyncMainContact =
-      accessibleBranches.length === 0
-        ? true
-        : Boolean(
-            (mainBranch && branchContactDrafts[mainBranch.id]) ||
-              (accessibleBranches.length === 1 && branchContactDrafts[accessibleBranches[0].id]),
-          );
-    const mainDraft =
-      mainBranch && branchContactDrafts[mainBranch.id]
-        ? branchContactDrafts[mainBranch.id]
-        : accessibleBranches.length === 1 && branchContactDrafts[accessibleBranches[0].id]
-          ? branchContactDrafts[accessibleBranches[0].id]
-          : null;
-
-    const nextSettings =
-      accessibleBranches.length === 0
-        ? {
-            ...tempSettings,
-            phones: phonesInput.split('\n').filter(Boolean),
-            addresses: addressesInput.split('\n').filter(Boolean),
-          }
-        : shouldSyncMainContact && mainDraft
-          ? {
-              ...tempSettings,
-              phones: mainDraft.phones,
-              addresses: mainDraft.addresses,
-              whatsappNumber: mainDraft.whatsappNumber,
-              facebookUrl: mainDraft.facebookUrl,
-              mapLocationUrl: mainDraft.mapLocationUrl,
-            }
-          : {
-              ...tempSettings,
-              phones: settings.phones,
-              addresses: settings.addresses,
-              whatsappNumber: settings.whatsappNumber,
-              facebookUrl: settings.facebookUrl,
-              mapLocationUrl: settings.mapLocationUrl,
-            };
+    const cleanAddresses = addressesInput.split('\n').map(a => a.trim()).filter(Boolean);
+    const nextSettings = {
+      ...tempSettings,
+      phones: phonesInput.split('\n').filter(Boolean),
+      addresses: cleanAddresses,
+      workingHours: {
+        weekdays: (tempSettings.workingHours?.weekdays || '').trim(),
+        friday: (tempSettings.workingHours?.friday || '').trim(),
+      },
+    };
 
     setSettings(nextSettings);
     const values = settingsToRow(nextSettings) as any;
@@ -3746,12 +3398,77 @@ const handlePrint = (title: string, contentHtml: string) => {
       ? await supabase.from('app_settings').update({ ...values, updated_at: new Date().toISOString() }).eq('id', row.id)
       : await supabase.from('app_settings').insert(values);
     if (error) { console.error('Failed to save settings:', error); alert('تعذر حفظ الإعدادات لكل الزوار. حاول مرة أخرى.'); return; }
-    setBranchContactDrafts({});
-    setDirtyUnscopedContact(false);
-    if (editedBranchIds.length > 0) {
-      await handleRefreshAll();
+
+    // Keep the single clinic_locations record in sync with Settings address & working hours
+    if (mainLocation?.id) {
+      const locationPatch: Record<string, unknown> = {
+        updated_at: new Date().toISOString(),
+        branch_settings: {
+          ...(mainLocation.branchSettings || {}),
+          addresses: cleanAddresses,
+        },
+      };
+      if (cleanAddresses.length > 0) {
+        locationPatch.address = cleanAddresses[0];
+      }
+      const { schedule, updated } = workingHoursToWeeklySchedule(
+        nextSettings.workingHours,
+        mainLocation.weeklySchedule,
+      );
+      if (updated) {
+        locationPatch.weekly_schedule = schedule;
+      }
+      const { error: locError } = await supabase.from('clinic_locations').update(locationPatch as any).eq('id', mainLocation.id);
+      if (locError) {
+        console.warn('Failed to sync clinic_locations with settings:', locError.message);
+      }
     }
+
+    await Promise.all([refreshPanelRealtime(), Promise.resolve(onRefresh?.())]);
     alert('تم حفظ الإعدادات بنجاح');
+  };
+
+  const handleLocationSavedFromPanel = async (savedLoc: ClinicLocation) => {
+    if (!savedLoc.isMain && allBranches.length > 1) return;
+    const fullAddr = formatLocationFullAddress(savedLoc).trim();
+    const satDay = savedLoc.weeklySchedule?.['6'];
+    const friDay = savedLoc.weeklySchedule?.['5'];
+    const weekdayHours =
+      satDay?.enabled && satDay.shifts?.length
+        ? formatShiftsArabic(satDay.shifts)
+        : 'مغلق';
+    const fridayHours =
+      friDay?.enabled && friDay.shifts?.length
+        ? formatShiftsArabic(friDay.shifts)
+        : 'مغلق';
+    const nextAddresses = fullAddr ? [fullAddr] : tempSettings.addresses;
+    const nextSettings = {
+      ...tempSettings,
+      addresses: nextAddresses,
+      workingHours: {
+        weekdays: weekdayHours,
+        friday: fridayHours,
+      },
+    };
+    setTempSettings(nextSettings);
+    setAddressesInput(nextAddresses.join('\n'));
+    setSettings(nextSettings);
+
+    const values = settingsToRow(nextSettings) as any;
+    const { data: row } = await supabase
+      .from('app_settings')
+      .select('id')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (row) {
+      await supabase
+        .from('app_settings')
+        .update({ ...values, updated_at: new Date().toISOString() })
+        .eq('id', row.id);
+    } else {
+      await supabase.from('app_settings').insert(values);
+    }
   };
   const handleGetCurrentLocation = () => { if (navigator.geolocation) { navigator.geolocation.getCurrentPosition((position) => { const lat = position.coords.latitude; const lng = position.coords.longitude; updateContactField({ mapLocationUrl: `https://www.google.com/maps?q=${lat},${lng}` }); }, (error) => alert('تعذر تحديد الموقع.')); } else alert('المتصفح لا يدعم تحديد الموقع.'); };
 
@@ -4226,13 +3943,6 @@ const handlePrint = (title: string, contentHtml: string) => {
         .filter((fu: any) => {
           const fuId = String(fu?.id || '');
           if (!fuId || seenFollowupIds.has(fuId)) return false;
-          if (isSpecificBranchSelected) {
-            const fuBid = recordBranchIdOf(fu);
-            const matchesBranch = fuBid
-              ? fuBid === selectedBranchId
-              : Boolean(fu.patient_id && scopedPatientIdSet.has(String(fu.patient_id)));
-            if (!matchesBranch) return false;
-          }
           const status = String(fu.status || 'scheduled');
           const scheduledDate = String(fu.scheduled_date || '');
           if (status !== 'scheduled' || fu.reminder_sent === true) return false;
@@ -4403,14 +4113,6 @@ const handlePrint = (title: string, contentHtml: string) => {
             </aside>
             <main className="flex-1 min-w-0">
                 {canAccessSection(currentUser, activeTab) && (<>
-                {allBranches.length > 0 && (
-                  <BranchSwitcherBar
-                    branches={accessibleBranches}
-                    selectedBranchId={selectedBranchId}
-                    onSelectBranch={setSelectedBranchId}
-                    currentUser={currentUser}
-                  />
-                )}
                 {activeTab === 'overview' && (
                   <OverviewDashboard
                     bookings={scopedBookings}
@@ -4432,8 +4134,7 @@ const handlePrint = (title: string, contentHtml: string) => {
                     contractingCompaniesCount={scopedContractingList.length}
                     complaintsFallback={scopedComplaints}
                     branches={accessibleBranches}
-                    selectedBranchId={selectedBranchId}
-                    onSelectBranch={setSelectedBranchId}
+                    selectedBranchId="all"
                     doctorAssignments={branchDoctorAssignments}
                     allBranchesBookings={allBookings}
                     allBranchesOperations={operations}
@@ -4462,19 +4163,10 @@ const handlePrint = (title: string, contentHtml: string) => {
                                 <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">رابط إنستجرام (اختياري)</label><input type="url" dir="ltr" value={newDoctor.instagramUrl} onChange={e => setNewDoctor({...newDoctor, instagramUrl: e.target.value})} className={inputClass} placeholder="https://instagram.com/..." /></div>
                                 <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">رابط موقع إكس X (اختياري)</label><input type="url" dir="ltr" value={newDoctor.xUrl} onChange={e => setNewDoctor({...newDoctor, xUrl: e.target.value})} className={inputClass} placeholder="https://x.com/..." /></div>
                                 <div className="md:col-span-2 lg:col-span-3"><label className="text-xs font-bold text-[#718394] mb-1.5 block">إدارة مواعيد العمل</label><div className="flex gap-2"><input type="date" value={dateInput} onChange={e => setDateInput(e.target.value)} className={inputClass} /><button onClick={handleAddDateToNewDoctor} className="fv-btn-primary px-6 rounded-xl font-bold shrink-0">إضافة يوم</button></div><div className="flex wrap gap-2 mt-3">{newDoctor.availableDates.map(date => (<span key={date} className="bg-[#087F8C]/10 text-[#087F8C] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-2 border border-[#087F8C]/20 fv-num">{date}<button onClick={() => handleRemoveDateFromNewDoctor(date)} className="text-red-500 hover:scale-110"><X size={14}/></button></span>))}</div></div>
-                                {allBranches.length > 0 && (
-                                  <DoctorBranchAssignmentsEditor
-                                    branches={allBranches}
-                                    drafts={doctorBranchDrafts}
-                                    onChange={setDoctorBranchDrafts}
-                                    canManageBranch={canManageDoctorBranch}
-                                    inputClass={inputClass}
-                                  />
-                                )}
                             </div>
-                            <div className="flex gap-3 mt-7"><button onClick={handleAddDoctor} className="fv-btn-primary font-black py-3.5 px-8 rounded-xl flex items-center gap-2">{editingDoctorId ? <Save size={18}/> : <Plus size={18} />} {editingDoctorId ? t.save : 'حفظ بيانات الطبيب'}</button>{editingDoctorId && (<button onClick={() => { setEditingDoctorId(null); setDoctorBranchDrafts([]); setNewDoctor({ name: '', specialty: '', image: '', maxPatients: 10, fee: 150, availableDates: [], patientsPerHour: 4, topSpecialtiesStr: '', experience: 10, education: '', followUpExamCount: 2, followUpSurgeryCount: 3, facebookUrl: '', youtubeUrl: '', tiktokUrl: '', websiteUrl: '', instagramUrl: '', xUrl: '' }); }} className="bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-bold py-3.5 px-8 rounded-xl hover:bg-white transition-all flex items-center gap-2">إلغاء التعديل</button>)}</div>
+                            <div className="flex gap-3 mt-7"><button onClick={handleAddDoctor} className="fv-btn-primary font-black py-3.5 px-8 rounded-xl flex items-center gap-2">{editingDoctorId ? <Save size={18}/> : <Plus size={18} />} {editingDoctorId ? t.save : 'حفظ بيانات الطبيب'}</button>{editingDoctorId && (<button onClick={() => { setEditingDoctorId(null); setNewDoctor({ name: '', specialty: '', image: '', maxPatients: 10, fee: 150, availableDates: [], patientsPerHour: 4, topSpecialtiesStr: '', experience: 10, education: '', followUpExamCount: 2, followUpSurgeryCount: 3, facebookUrl: '', youtubeUrl: '', tiktokUrl: '', websiteUrl: '', instagramUrl: '', xUrl: '' }); }} className="bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-bold py-3.5 px-8 rounded-xl hover:bg-white transition-all flex items-center gap-2">إلغاء التعديل</button>)}</div>
                         </div>
-                        <div className={cardClass}><div className="flex justify-between items-center mb-6 gap-4 flex-wrap"><h3 className="text-lg font-black text-[#172B3A]">قائمة الأطباء الحاليين (<span className="fv-num">{filteredDoctorsList.length}</span>)</h3><div className="relative w-64"><Search className="absolute right-3 top-3 text-[#718394]" size={18} /><input type="text" placeholder="ابحث عن طبيب..." value={doctorSearchTerm} onChange={e => setDoctorSearchTerm(e.target.value)} className={`${inputClass} pr-10 py-2`} /></div></div><div className="grid grid-cols-1 md:grid-cols-2 gap-5">{filteredDoctorsList.map(doc => { const dbDocUuid = findDbDoctor(doc.id, doc.name)?.id as string | undefined; const docBranchRows = dbDocUuid ? branchDoctorAssignments.filter(a => a.doctorId === dbDocUuid) : []; return (<div key={doc.id} className={`bg-[#F5FAFC] p-5 rounded-2xl border ${editingDoctorId === doc.id ? 'border-[#087F8C] bg-white ring-2 ring-[#087F8C]/20' : 'border-[#DFEAF0]'} flex gap-5 hover:bg-white hover:shadow-md transition-all group`}><img src={doc.image} className="w-22 h-22 rounded-xl object-cover border border-[#DFEAF0]" /><div className="flex-1 min-w-0"><div className="flex justify-between items-start"><h4 className="font-black text-base text-[#172B3A]">{doc.name}</h4><div className="flex gap-1"><button onClick={() => handleEditDoctorRequest(doc)} className="text-[#087F8C] hover:bg-[#087F8C]/10 p-2 rounded-lg transition-all" title="تعديل"><Edit2 size={16}/></button><button onClick={() => setDeletingDoctorId(doc.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-all" title="حذف"><Trash2 size={16}/></button></div></div><p className="text-xs text-[#087F8C] font-bold mb-2">{doc.specialty}</p>{docBranchRows.length > 0 && (<div className="flex flex-wrap gap-1 mb-2.5">{docBranchRows.map(ar => { const br = allBranches.find(b => b.id === ar.branchId); if (!br) return null; return (<span key={ar.id} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${ar.isActive !== false ? 'bg-[#087F8C]/10 text-[#087F8C] border-[#087F8C]/25' : 'bg-amber-50 text-amber-800 border-amber-200'}`}><MapPin size={10} />{br.name}{ar.isActive === false ? ' (متوقف)' : ''}</span>); })}</div>)}<div className="grid grid-cols-2 gap-2 text-[11px] font-bold text-[#718394] fv-num"><div className="flex items-center gap-1"><Banknote size={12} className="text-[#087F8C]"/> {doc.fee} ج.م</div><div className="flex items-center gap-1"><Users size={12} className="text-[#1769AA]"/> {doc.patientsPerHour} / ساعة</div><div className="flex items-center gap-1"><Eye size={12}/> متابعات كشف: {doc.followUpExamCount || 0}</div><div className="flex items-center gap-1"><Scissors size={12}/> متابعات عمليات: {doc.followUpSurgeryCount || 0}</div></div><div className="mt-3 pt-3 border-t border-[#DFEAF0]"><div className="flex wrap gap-1.5">{doc.topSpecialties.map(spec => (<span key={spec} className="bg-white px-2 py-0.5 rounded-md border border-[#DFEAF0] text-[10px] font-bold text-[#172B3A]">{spec}</span>))}</div><DoctorSocialLinks doc={doc} compact /></div></div></div>); })}</div></div>
+                        <div className={cardClass}><div className="flex justify-between items-center mb-6 gap-4 flex-wrap"><h3 className="text-lg font-black text-[#172B3A]">قائمة الأطباء الحاليين (<span className="fv-num">{filteredDoctorsList.length}</span>)</h3><div className="relative w-64"><Search className="absolute right-3 top-3 text-[#718394]" size={18} /><input type="text" placeholder="ابحث عن طبيب..." value={doctorSearchTerm} onChange={e => setDoctorSearchTerm(e.target.value)} className={`${inputClass} pr-10 py-2`} /></div></div><div className="grid grid-cols-1 md:grid-cols-2 gap-5">{filteredDoctorsList.map(doc => (<div key={doc.id} className={`bg-[#F5FAFC] p-5 rounded-2xl border ${editingDoctorId === doc.id ? 'border-[#087F8C] bg-white ring-2 ring-[#087F8C]/20' : 'border-[#DFEAF0]'} flex gap-5 hover:bg-white hover:shadow-md transition-all group`}><img src={doc.image} className="w-22 h-22 rounded-xl object-cover border border-[#DFEAF0]" /><div className="flex-1 min-w-0"><div className="flex justify-between items-start"><h4 className="font-black text-base text-[#172B3A]">{doc.name}</h4><div className="flex gap-1"><button onClick={() => handleEditDoctorRequest(doc)} className="text-[#087F8C] hover:bg-[#087F8C]/10 p-2 rounded-lg transition-all" title="تعديل"><Edit2 size={16}/></button><button onClick={() => setDeletingDoctorId(doc.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-all" title="حذف"><Trash2 size={16}/></button></div></div><p className="text-xs text-[#087F8C] font-bold mb-2">{doc.specialty}</p><div className="grid grid-cols-2 gap-2 text-[11px] font-bold text-[#718394] fv-num"><div className="flex items-center gap-1"><Banknote size={12} className="text-[#087F8C]"/> {doc.fee} ج.م</div><div className="flex items-center gap-1"><Users size={12} className="text-[#1769AA]"/> {doc.patientsPerHour} / ساعة</div><div className="flex items-center gap-1"><Eye size={12}/> متابعات كشف: {doc.followUpExamCount || 0}</div><div className="flex items-center gap-1"><Scissors size={12}/> متابعات عمليات: {doc.followUpSurgeryCount || 0}</div></div><div className="mt-3 pt-3 border-t border-[#DFEAF0]"><div className="flex wrap gap-1.5">{doc.topSpecialties.map(spec => (<span key={spec} className="bg-white px-2 py-0.5 rounded-md border border-[#DFEAF0] text-[10px] font-bold text-[#172B3A]">{spec}</span>))}</div><DoctorSocialLinks doc={doc} compact /></div></div></div>))}</div></div>
                     </div>
                 )}
                 {activeTab === 'bookings' && (
@@ -4589,9 +4281,11 @@ const handlePrint = (title: string, contentHtml: string) => {
                   contractingList={contractingList}
                   staffMembers={realtimeData.staffMembers}
                   locations={accessibleBranches}
+                  scheduleExceptions={scheduleExceptions}
                   doctorBranchAssignments={branchDoctorAssignments}
                   doctorUuidById={(d) => findDbDoctor(d.id, d.name)?.id as string | undefined}
                   workingHours={settings.workingHours}
+                  clinicAddress={(settings.addresses || []).map(a => a.trim()).filter(Boolean)[0] || ''}
                   currentUser={currentUser}
                   actor={{ userId: currentUserUuid, name: currentUser.name }}
                   prefilledPatient={staffBookingPrefillPatient}
@@ -4716,7 +4410,7 @@ const handlePrint = (title: string, contentHtml: string) => {
                                 <ImageIcon size={20} className="text-[#087F8C]"/> 
                                 إدارة شعارات الشركاء (الصفحة الرئيسية)
                             </h3>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">{accessibleBranches.length > 0 && (<div><label className="text-xs font-bold text-[#718394] mb-1.5 block">الفرع *</label><select value={newPartner.branchId} onChange={e => setNewPartner({...newPartner, branchId: e.target.value})} className={inputClass} required><option value="">-- اختر الفرع --</option>{accessibleBranches.map(loc => (<option key={loc.id} value={loc.id}>{loc.name}</option>))}</select></div>)}<div><label className="text-xs font-bold text-[#718394] mb-1.5 block">اسم الجهة / الشركة</label><input type="text" value={newPartner.name} onChange={e => setNewPartner({...newPartner, name: e.target.value})} className={inputClass} /></div><div><label className="text-xs font-bold text-[#718394] mb-1.5 block">نوع التغطية / نسبة الخصم</label><input type="text" value={newPartner.description} onChange={e => setNewPartner({...newPartner, description: e.target.value})} className={inputClass} placeholder="مثال: تغطية 80%" /></div><div><label className="text-xs font-bold text-[#718394] mb-1.5 block">شعار الجهة</label><div className="flex gap-2"><input type="text" value={newPartner.logo} onChange={e => setNewPartner({...newPartner, logo: e.target.value})} className={inputClass} /><label className="bg-[#F5FAFC] p-3 rounded-xl cursor-pointer border border-[#DFEAF0] hover:bg-white"><Upload size={18} className="text-[#087F8C]"/><input type="file" onChange={e => handleFileUpload(e, (val) => setNewPartner({...newPartner, logo: val}))} className="hidden"/></label></div></div></div><button onClick={handleAddPartner} className="mt-7 fv-btn-primary font-bold py-3.5 px-8 rounded-xl flex items-center gap-2"><Plus size={18}/> إضافة شريك (للعرض فقط)</button>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-5"><div><label className="text-xs font-bold text-[#718394] mb-1.5 block">اسم الجهة / الشركة</label><input type="text" value={newPartner.name} onChange={e => setNewPartner({...newPartner, name: e.target.value})} className={inputClass} /></div><div><label className="text-xs font-bold text-[#718394] mb-1.5 block">نوع التغطية / نسبة الخصم</label><input type="text" value={newPartner.description} onChange={e => setNewPartner({...newPartner, description: e.target.value})} className={inputClass} placeholder="مثال: تغطية 80%" /></div><div><label className="text-xs font-bold text-[#718394] mb-1.5 block">شعار الجهة</label><div className="flex gap-2"><input type="text" value={newPartner.logo} onChange={e => setNewPartner({...newPartner, logo: e.target.value})} className={inputClass} /><label className="bg-[#F5FAFC] p-3 rounded-xl cursor-pointer border border-[#DFEAF0] hover:bg-white"><Upload size={18} className="text-[#087F8C]"/><input type="file" onChange={e => handleFileUpload(e, (val) => setNewPartner({...newPartner, logo: val}))} className="hidden"/></label></div></div></div><button onClick={handleAddPartner} className="mt-7 fv-btn-primary font-bold py-3.5 px-8 rounded-xl flex items-center gap-2"><Plus size={18}/> إضافة شريك (للعرض فقط)</button>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">{scopedPartners.map(p => (<div key={p.id} className="bg-white rounded-2xl border border-[#DFEAF0] shadow-xs hover:shadow-md transition-all p-5 relative group flex items-center gap-4"><div className="w-14 h-14 rounded-xl border border-[#DFEAF0] p-1 flex items-center justify-center bg-[#F5FAFC] overflow-hidden"><img src={p.logo} className="w-full h-full object-contain" /></div><div className="flex-1"><h4 className="font-black text-sm text-[#172B3A]">{p.name}</h4><p className="text-xs text-[#718394] mt-1">{p.description}</p></div><button onClick={() => setDeletingPartnerId(p.id)} className="absolute top-3.5 left-3.5 text-red-500 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity"><Trash2 size={17}/></button></div>))}</div>
                     </div>
@@ -4755,24 +4449,29 @@ const handlePrint = (title: string, contentHtml: string) => {
                            <div className="md:col-span-2"><label className="text-xs font-bold text-[#718394] mb-1.5 block">عنوان الترحيب الرئيسي</label><input type="text" value={tempSettings.heroTitle} onChange={e => setTempSettings({...tempSettings, heroTitle: e.target.value})} className={inputClass} /></div>
                            <div className="md:col-span-2"><label className="text-xs font-bold text-[#718394] mb-1.5 block">وصف الترحيب</label><textarea value={tempSettings.heroDescription} onChange={e => setTempSettings({...tempSettings, heroDescription: e.target.value})} className={inputClass} rows={2} /></div>
                            
-                           {accessibleBranches.length > 0 && (
-                             <div className="md:col-span-2">
-                               <label className="text-xs font-bold text-[#718394] mb-1.5 block">الفرع (لأرقام الهواتف والواتساب والعناوين) *</label>
-                               <select
-                                 value={contactBranchId}
-                                 onChange={e => handleSelectContactBranch(e.target.value)}
-                                 className={inputClass}
-                                 required
-                               >
-                                 <option value="">-- اختر الفرع --</option>
-                                 {accessibleBranches.map(loc => (
-                                   <option key={loc.id} value={loc.id}>{loc.name}</option>
-                                 ))}
-                               </select>
-                             </div>
-                           )}
                            <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">أرقام الهواتف (كل رقم في سطر)</label><textarea value={phonesInput} onChange={e => updateContactField({ phonesText: e.target.value })} className={`${inputClass} fv-num`} rows={3} /></div>
-                           <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">العناوين (كل عنوان في سطر)</label><textarea value={addressesInput} onChange={e => updateContactField({ addressesText: e.target.value })} className={inputClass} rows={3} /></div>
+                           <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">عنوان المركز / العناوين (كل عنوان في سطر)</label><textarea value={addressesInput} onChange={e => updateContactField({ addressesText: e.target.value })} className={inputClass} rows={3} placeholder="مثال: الأقصر، شارع خالد بن الوليد - الدور الثالث" /></div>
+                           <div>
+                             <label className="text-xs font-bold text-[#718394] mb-1.5 block">مواعيد العمل (السبت - الخميس)</label>
+                             <input
+                               type="text"
+                               value={tempSettings.workingHours?.weekdays || ''}
+                               onChange={e => setTempSettings({ ...tempSettings, workingHours: { ...tempSettings.workingHours, weekdays: e.target.value } })}
+                               className={inputClass}
+                               placeholder="9:00 صباحاً - 9:00 مساءً"
+                             />
+                           </div>
+                           <div>
+                             <label className="text-xs font-bold text-[#718394] mb-1.5 block">مواعيد العمل (الجمعة)</label>
+                             <input
+                               type="text"
+                               value={tempSettings.workingHours?.friday || ''}
+                               onChange={e => setTempSettings({ ...tempSettings, workingHours: { ...tempSettings.workingHours, friday: e.target.value } })}
+                               className={inputClass}
+                               placeholder="4:00 مساءً - 9:00 مساءً (أو مغلق)"
+                             />
+                           </div>
+                           <p className="md:col-span-2 text-[11px] text-[#718394] -mt-2">مثال: 9:00 صباحاً - 9:00 مساءً أو اكتب &quot;مغلق&quot; ليوم الإجازة. يتم ربط عنوان المركز ومواعيد العمل تلقائياً بنموذج الحجز وتذييل الموقع.</p>
                            
                         </div>
 
@@ -4783,7 +4482,7 @@ const handlePrint = (title: string, contentHtml: string) => {
                                 </h4>
                                 <button 
                                 onClick={() => {
-                                    const newMethod: PaymentMethod = { id: Date.now().toString(), type: 'wallet', label: '', detail: '', branchId: isSpecificBranchSelected ? selectedBranchId : '' };
+                                    const newMethod: PaymentMethod = { id: Date.now().toString(), type: 'wallet', label: '', detail: '' };
                                     setTempSettings({...tempSettings, paymentMethods: [...tempSettings.paymentMethods, newMethod]});
                                 }}
                                 className="fv-btn-primary px-4 py-2 rounded-xl text-xs font-bold"
@@ -4795,29 +4494,8 @@ const handlePrint = (title: string, contentHtml: string) => {
                             <div className="grid gap-4">
                                 {tempSettings.paymentMethods
                                   .map((method, idx) => ({ method, idx }))
-                                  .filter(({ method }) => !isSpecificBranchSelected || method.branchId === selectedBranchId)
                                   .map(({ method, idx }) => (
                                 <div key={method.id} className="bg-[#F5FAFC] p-4 rounded-2xl border border-[#DFEAF0] flex flex-wrap gap-3 items-end">
-                                    {accessibleBranches.length > 0 && (
-                                    <div className="flex-1 min-w-[160px] space-y-1">
-                                    <label className="text-[11px] font-bold text-[#718394] mr-1">الفرع *</label>
-                                    <select
-                                        className="w-full p-2.5 rounded-xl border border-[#DFEAF0] bg-white text-sm font-bold text-[#172B3A]"
-                                        value={method.branchId || ''}
-                                        required
-                                        onChange={(e) => {
-                                        const updated = [...tempSettings.paymentMethods];
-                                        updated[idx].branchId = e.target.value;
-                                        setTempSettings({...tempSettings, paymentMethods: updated});
-                                        }}
-                                    >
-                                        <option value="">-- اختر الفرع --</option>
-                                        {accessibleBranches.map((loc) => (
-                                          <option key={loc.id} value={loc.id}>{loc.name}</option>
-                                        ))}
-                                    </select>
-                                    </div>
-                                    )}
 
                                     <div className="flex-1 min-w-[150px] space-y-1">
                                     <label className="text-[11px] font-bold text-[#718394] mr-1">نوع الوسيلة</label>
@@ -4887,22 +4565,6 @@ const handlePrint = (title: string, contentHtml: string) => {
                             <h3 className="text-lg font-black text-[#172B3A]">روابط التواصل والموقع</h3>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                          {accessibleBranches.length > 0 && (
-                            <div className="md:col-span-2">
-                              <label className="text-xs font-bold text-[#718394] mb-1.5 block">الفرع (لروابط التواصل والموقع) *</label>
-                              <select
-                                value={contactBranchId}
-                                onChange={e => handleSelectContactBranch(e.target.value)}
-                                className={inputClass}
-                                required
-                              >
-                                <option value="">-- اختر الفرع --</option>
-                                {accessibleBranches.map(loc => (
-                                  <option key={loc.id} value={loc.id}>{loc.name}</option>
-                                ))}
-                              </select>
-                            </div>
-                          )}
                           <div>
                             <label className="text-xs font-bold text-[#718394] mb-1.5 block">رابط الفيسبوك</label>
                             <input 
@@ -5047,6 +4709,7 @@ const handlePrint = (title: string, contentHtml: string) => {
                         inputClass={inputClass}
                         cardClass={cardClass}
                         onLocationsChanged={handleRefreshAll}
+                        onLocationSaved={handleLocationSavedFromPanel}
                         doctors={(realtimeData.doctors || []).map((d: any) => ({
                           id: String(d.id),
                           name: String(d.name || ''),
@@ -5076,27 +4739,16 @@ const handlePrint = (title: string, contentHtml: string) => {
                                 {editingServiceId ? 'تعديل الخدمة الطبية' : 'إضافة خدمة طبية جديدة'}
                             </h3>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                                {accessibleBranches.length > 0 && (
-                                    <div className="md:col-span-2">
-                                        <label className="text-xs font-bold text-[#718394] mb-1.5 block">الفرع *</label>
-                                        <select
-                                            value={newService.branchId}
-                                            onChange={e => setNewService({...newService, branchId: e.target.value})}
-                                            className={inputClass}
-                                            required
-                                        >
-                                            <option value="">-- اختر الفرع --</option>
-                                            {accessibleBranches.map(loc => (
-                                                <option key={loc.id} value={loc.id}>{loc.name}</option>
-                                            ))}
-                                        </select>
-                                    </div>
-                                )}
                                 <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">عنوان الخدمة</label><input type="text" value={newService.title} onChange={e => setNewService({...newService, title: e.target.value})} className={inputClass} /></div>
                                 <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">السعر (ج.م)</label><input type="number" value={newService.price} onChange={e => setNewService({...newService, price: Number(e.target.value)})} className={`${inputClass} fv-num`} /></div>
                                 <div className="md:col-span-2"><label className="text-xs font-bold text-[#718394] mb-1.5 block">وصف الخدمة</label><input type="text" value={newService.description} onChange={e => setNewService({...newService, description: e.target.value})} className={inputClass} /></div>
                                 <div><label className="text-xs font-bold text-[#718394] mb-2 block">اختر أيقونة للخدمة</label><div className="grid grid-cols-4 sm:grid-cols-6 lg:grid-cols-7 gap-2 p-4 bg-[#F5FAFC] rounded-2xl border border-[#DFEAF0] max-h-60 overflow-y-auto">{Object.keys(ICON_MAP).map(icon => { const Icon = ICON_MAP[icon]; const iconLabel = SERVICE_3D_ICON_LABELS[icon] || icon; return (<button key={icon} type="button" onClick={() => setNewService({...newService, iconName: icon})} className={`p-2.5 rounded-xl transition-all flex flex-col items-center justify-center gap-1 ${newService.iconName === icon ? 'bg-[#EBF8FA] text-[#087F8C] border-2 border-[#087F8C] scale-105 shadow-md' : 'bg-white text-[#718394] border border-[#DFEAF0] hover:border-[#087F8C] hover:text-[#087F8C]'}`} title={iconLabel}><Icon size={26}/><span className="text-[8px] font-bold truncate w-full text-center">{iconLabel}</span></button>) })}</div></div>
                                 <div><label className="text-xs font-bold text-[#718394] mb-2 block">اللون المميز</label><div className="flex flex-wrap gap-3 p-4 bg-[#F5FAFC] rounded-2xl border border-[#DFEAF0]">{AVAILABLE_COLORS.map(color => (<button key={color.value} onClick={() => setNewService({...newService, color: color.value})} className={`w-10 h-10 rounded-full ${color.bg} transition-all ${newService.color === color.value ? 'ring-4 ring-[#25B8C7]/50 scale-110' : 'hover:scale-105 opacity-80'}`} title={color.name}></button>))}</div></div>
+                                <ServiceAvailabilityEditor
+                                  value={newService.availability}
+                                  onChange={(availability) => setNewService({ ...newService, availability })}
+                                  inputClass={inputClass}
+                                />
                             </div>
                             <div className="flex gap-3 mt-7">
                                 <button onClick={handleAddService} className="fv-btn-primary px-8 py-3.5 rounded-xl font-bold flex items-center gap-2">
@@ -5104,18 +4756,38 @@ const handlePrint = (title: string, contentHtml: string) => {
                                     {editingServiceId ? 'حفظ التعديلات' : 'إضافة الخدمة'}
                                 </button>
                                 {editingServiceId && (
-                                    <button onClick={() => { setEditingServiceId(null); setNewService({ title: '', description: '', iconName: 'Eye', color: 'text-blue-600', price: 200, branchId: '' }); }} className="bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] px-6 py-3.5 rounded-xl font-bold hover:bg-white">إلغاء</button>
+                                    <button onClick={() => { setEditingServiceId(null); setNewService({ title: '', description: '', iconName: 'Eye', color: 'text-blue-600', price: 200, branchId: '', availability: { isActive: true, isPubliclyBookable: true, isStaffBookable: true, availableFrom: null, availableUntil: null, useCustomSchedule: false, weeklySchedule: null, unavailableMessage: '' } }); }} className="bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] px-6 py-3.5 rounded-xl font-bold hover:bg-white">إلغاء</button>
                                 )}
                             </div>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
                             {scopedServices.map(service => { 
-                                const Icon = getService3DIcon(service.iconName); 
+                                const Icon = getService3DIcon(service.iconName);
+                                const isDisabled = service.isActive === false;
                                 return (
-                                    <div key={service.id} className="bg-white p-5 rounded-2xl border border-[#DFEAF0] shadow-xs hover:shadow-md transition-all flex items-center gap-4 relative group">
+                                    <div key={service.id} className={`bg-white p-5 rounded-2xl border border-[#DFEAF0] shadow-xs hover:shadow-md transition-all flex items-center gap-4 relative group ${isDisabled ? 'opacity-75' : ''}`}>
                                         <div className={`p-3 rounded-xl bg-[#F5FAFC] border border-[#DFEAF0] ${service.color}`}><Icon size={32}/></div>
-                                        <div className="flex-1 min-w-0"><h4 className="font-black text-sm text-[#172B3A]">{service.title}</h4><p className="text-xs font-bold text-[#087F8C] fv-num">{service.price} ج.م</p></div>
+                                        <div className="flex-1 min-w-0">
+                                          <h4 className="font-black text-sm text-[#172B3A]">{service.title}</h4>
+                                          <p className="text-xs font-bold text-[#087F8C] fv-num">{service.price} ج.م</p>
+                                          <div className="flex flex-wrap gap-1 mt-1.5">
+                                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${isDisabled ? 'bg-red-50 text-red-700 border-red-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                                              {isDisabled ? 'متوقفة مؤقتاً' : 'متاحة'}
+                                            </span>
+                                            {!isDisabled && service.isPubliclyBookable === false && (
+                                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md border bg-amber-50 text-amber-700 border-amber-200">
+                                                موظفين فقط
+                                              </span>
+                                            )}
+                                            {service.useCustomSchedule && (
+                                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md border bg-[#EBF8FA] text-[#087F8C] border-[#B8E6EC]">
+                                                جدول مخصص
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
                                         <div className="flex flex-col gap-1">
+                                            <button onClick={() => handleToggleServiceActive(service)} className={`p-2 rounded-lg ${isDisabled ? 'text-emerald-600 hover:bg-emerald-50' : 'text-amber-600 hover:bg-amber-50'}`} title={isDisabled ? 'تفعيل الخدمة' : 'إيقاف مؤقت'}><Power size={15}/></button>
                                             <button onClick={() => handleEditServiceClick(service)} className="text-[#087F8C] hover:bg-[#087F8C]/10 p-2 rounded-lg" title="تعديل"><Edit2 size={16}/></button>
                                             <button onClick={() => setDeletingServiceId(service.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg" title="حذف"><Trash2 size={16}/></button>
                                         </div>
@@ -5182,6 +4854,21 @@ const handlePrint = (title: string, contentHtml: string) => {
                     cardClass={cardClass}
                     inputClass={inputClass}
                     onPrintReport={handlePrint}
+                    onOpenPatientEmr={
+                      hasEmrPermission(currentUser, 'emr_view')
+                        ? (entry) => {
+                            setEmrTargetContext({
+                              patientId: entry.patientId,
+                              patientPhone: entry.patientPhone,
+                              patientName: entry.patientName,
+                              bookingId: entry.bookingId,
+                              doctorName: entry.doctorName,
+                              visitDate: entry.appointmentDate || entry.queueDate,
+                            });
+                            setActiveTab('emr');
+                          }
+                        : undefined
+                    }
                   />
                 )}
                 {activeTab === 'emr' && (
@@ -5283,6 +4970,7 @@ const handlePrint = (title: string, contentHtml: string) => {
                         </div>
                      </div>
                      <GoogleDrivePanel cardClass={cardClass} inputClass={inputClass} backupFileName={backupFileName} />
+                     <BackupMonitoringPanel cardClass={cardClass} inputClass={inputClass} backupFileName={backupFileName} />
                   </div>
                 )}
                 {activeTab === 'contact-logs' && (
@@ -5805,29 +5493,9 @@ const DoctorsList = ({
 
         {isLoading && <SectionLoading language={language} />}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-          {filteredDoctors.map(doctor => {
-              const assignedBranches = getDoctorAssignedBranches(
-                doctor.dbId,
-                activeBranches,
-                doctorBranchAssignments,
-                { activeOnly: true },
-              );
-              return (
+          {filteredDoctors.map(doctor => (
               <div key={doctor.id} className="group relative glass-doctor-card rounded-3xl overflow-hidden transition-all duration-300 flex flex-col h-full">
                 <div className="h-1.5 w-full bg-gradient-to-r from-[#101D4D] via-[#2459A8] to-[#3677D8]"></div>
-                {assignedBranches.length > 0 && (
-                  <div className="px-6 pt-4 pb-0 flex flex-wrap justify-center gap-1.5" data-testid={`doctor-branches-${doctor.id}`}>
-                    {assignedBranches.map((branch) => (
-                      <span
-                        key={branch.id}
-                        className="inline-flex items-center gap-1 bg-[#F1F6FD] text-[#2459A8] px-2.5 py-1 rounded-lg text-[11px] font-bold border border-[#DCE6F3]"
-                      >
-                        <MapPin size={12} className="shrink-0" />
-                        {branch.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
                 
                 <div className="p-7 md:p-8 grow flex flex-col">
                   <div className="relative mx-auto mb-7 group-hover:scale-[1.03] transition-transform duration-300">
@@ -5885,8 +5553,7 @@ const DoctorsList = ({
                   </div>
                 </div>
               </div>
-              );
-            })}
+          ))}
         </div>
       </div>
     </div>
@@ -5935,8 +5602,9 @@ const Services = ({ services, language, isLoading = false }: { services: Service
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-5">
           {services.map((service) => {
              const IconComp = getService3DIcon(service.iconName);
+             const publicCheck = isServiceBookableOnDate(service, undefined, 'public');
              return (
-                <div key={service.id} className="glass-service-card p-5 rounded-3xl transition-all duration-300 text-center group relative overflow-hidden flex flex-col h-full">
+                <div key={service.id} className={`glass-service-card p-5 rounded-3xl transition-all duration-300 text-center group relative overflow-hidden flex flex-col h-full ${!publicCheck.available ? 'opacity-80' : ''}`}>
                     <div className="w-15 h-15 mx-auto mb-4 rounded-2xl bg-[#F1F6FD] backdrop-blur-xs border border-[#DCE6F3] shadow-[0_4px_12px_-6px_rgba(16,29,77,0.1)] flex items-center justify-center group-hover:scale-105 transition-transform duration-300">
                         <IconComp size={34} className={service.color} />
                     </div>
@@ -5945,6 +5613,11 @@ const Services = ({ services, language, isLoading = false }: { services: Service
                     <div className="mt-auto">
                         <div className="w-full h-px bg-[#DCE6F3]/80 mb-3"></div>
                         <p className="text-lg font-black text-[#2459A8] fv-num">{service.price} <span className="text-[11px] text-[#64748B] font-bold">ج.م</span></p>
+                        {!publicCheck.available && (
+                            <p className="text-[10px] font-bold text-amber-700 mt-1 line-clamp-1">
+                                {service.unavailableMessage?.trim() || (language === 'ar' ? 'غير متاحة للحجز الإلكتروني حالياً' : 'Unavailable for online booking')}
+                            </p>
+                        )}
                     </div>
                 </div>
              );
@@ -6528,6 +6201,11 @@ const App = () => {
   const publicLocations = React.useMemo(
     () => (publicData.locations || []).map(rowToClinicLocation),
     [publicData.locations],
+  );
+
+  const publicScheduleExceptions = React.useMemo(
+    () => (publicData.scheduleExceptions || []).map(rowToScheduleException),
+    [publicData.scheduleExceptions],
   );
 
   const publicDoctorBranchAssignments = React.useMemo(
@@ -7560,6 +7238,7 @@ const handleNavigate = (sectionId: string) => {
            partners={partners} setPartners={setPartners}
            settings={settings} setSettings={setSettings}
            services={services} setServices={setServices}
+           scheduleExceptions={publicScheduleExceptions}
            t={t}
            handleSmsReminder={handleSmsReminder}
            handleWhatsAppReminder={handleWhatsAppReminder}
@@ -7569,7 +7248,7 @@ const handleNavigate = (sectionId: string) => {
            onRefresh={async () => {
              await Promise.all([
                refreshData(),
-               ...(['doctors', 'services', 'offers', 'medicalVideos', 'medicalVideoCategories', 'heroImages', 'partners', 'settings', 'locations', 'doctorBranchAssignments'] as const).map(refreshPublicData),
+               ...(['doctors', 'services', 'offers', 'medicalVideos', 'medicalVideoCategories', 'heroImages', 'partners', 'settings', 'locations', 'scheduleExceptions', 'doctorBranchAssignments'] as const).map(refreshPublicData),
              ]);
            }}
            onNotify={addNotification}
@@ -7633,8 +7312,9 @@ const handleNavigate = (sectionId: string) => {
         settings={settings}
         selectedOffer={selectedOffer}
         locations={publicLocations}
+        scheduleExceptions={publicScheduleExceptions}
         doctorBranchAssignments={publicDoctorBranchAssignments}
-        allowSameDay={Boolean(currentUser && editingBooking)}
+        allowSameDay={Boolean(currentUser)}
       />
 
       <InstapaySubmittedDialog result={instapayResult} onClose={() => setInstapayResult(null)} />

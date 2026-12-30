@@ -21,27 +21,96 @@ import {
   QUEUE_PRIORITY_WEIGHT,
   TERMINAL_PRIMARY_STATUSES,
   WAITING_QUEUE_STAGES,
+  type PublicQueueDisplayItem,
+  type PublicQueueDisplayPayload,
   type QueueBookingInput,
   type QueueDoctorStatsRow,
   type QueueEntryRecord,
   type QueueEventType,
   type QueueJourneyEventRecord,
   type QueueJourneyStage,
+  type QueuePeakHourRow,
+  type QueuePeriodComparison,
   type QueuePrimaryStatus,
   type QueuePriorityLevel,
   type QueueSettingsRecord,
   type QueueSortMode,
+  type QueueStageStatsRow,
+  type QueueStageStatus,
   type QueueStatisticsSummary,
 } from './patientQueueTypes';
+
+export const DEFAULT_DISPLAY_WELCOME_MESSAGE =
+  'أهلاً بكم في مركز برادة للعيون — يرجى الانتظار حتى ظهور رقم دوركم';
 
 const DEFAULT_QUEUE_SETTINGS: QueueSettingsRecord = {
   id: 1,
   autoSyncTodayBookings: true,
   delayThresholdMinutes: 30,
+  delayWarningMinutes: 20,
   enableOperationalStages: true,
   defaultQueueSort: 'arrival_then_appointment',
   requireCancelReason: false,
+  priorityOrderEnabled: true,
+  displayEnabled: true,
+  displayWelcomeMessage: DEFAULT_DISPLAY_WELCOME_MESSAGE,
+  displayRefreshSeconds: 10,
+  displayPageSize: 8,
+  displayPageIntervalSeconds: 8,
+  displayShowDoctor: true,
+  displayShowRoom: true,
+  displayShowStage: true,
+  displayAudioEnabled: true,
+  displayVoiceAnnouncement: true,
+  displayFullscreenHint: true,
+  doctorRooms: {},
 };
+
+const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.round(n), min), max);
+};
+
+const normalizeDoctorRooms = (raw: unknown): Record<string, string> => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = String(key || '').trim();
+    const cleanVal = String(val || '').trim();
+    if (cleanKey && cleanVal) out[cleanKey] = cleanVal.slice(0, 60);
+  }
+  return out;
+};
+
+/** Safe public-facing stage label — never exposes clinical sub-stages, measurements, or dilation drops. */
+export function mapStageToPublicLabel(stage: string, isCalled = false): string {
+  if (isCalled) return 'جاري النداء';
+  if (stage === 'داخل الكشف') return 'داخل الكشف';
+  if (stage === 'في انتظار الفحوصات' || stage === 'داخل الفحوصات') return 'قسم الفحوصات';
+  if (stage === 'العودة للطبيب') return 'متابعة الدور';
+  if (stage === 'تم إنهاء الزيارة') return 'مكتمل';
+  return 'في الانتظار';
+}
+
+/** Stable deduplication key so polling/refresh never repeats the same voice announcement. */
+export function buildTurnAnnouncementKey(item?: PublicQueueDisplayItem | null): string | null {
+  if (!item || !Number.isFinite(item.queueNumber)) return null;
+  if (!item.calledAt && !item.callCount) return null;
+  return `${item.queueNumber}:${item.calledAt || ''}:${item.callCount || 0}`;
+}
+
+/** Privacy-safe Arabic announcement text — NEVER contains patient name or personal/medical data. */
+export function buildArabicTurnAnnouncementText(
+  item: PublicQueueDisplayItem,
+  showRoom = true,
+): string {
+  const base = `الدور رقم ${item.queueNumber}`;
+  if (showRoom && item.roomLabel?.trim()) {
+    return `${base}، يرجى التوجه إلى ${item.roomLabel.trim()}`;
+  }
+  return `${base}، يرجى التوجه للاستقبال`;
+}
 
 const isMissingRpcError = (error: { code?: string; message?: string } | null | undefined): boolean => {
   if (!error) return false;
@@ -146,13 +215,31 @@ export function sortQueueEntries(
 const mapSettingsRow = (r: Record<string, unknown> | null | undefined): QueueSettingsRecord => {
   if (!r) return { ...DEFAULT_QUEUE_SETTINGS };
   const rawSort = String(r.default_queue_sort || '') as QueueSortMode;
+  const welcome =
+    typeof r.display_welcome_message === 'string' && r.display_welcome_message.trim()
+      ? r.display_welcome_message.trim()
+      : DEFAULT_DISPLAY_WELCOME_MESSAGE;
   return {
     id: Number(r.id || 1),
     autoSyncTodayBookings: r.auto_sync_today_bookings !== false,
-    delayThresholdMinutes: Math.min(Math.max(Number(r.delay_threshold_minutes || 30), 5), 480),
+    delayThresholdMinutes: clampInt(r.delay_threshold_minutes, 30, 5, 480),
+    delayWarningMinutes: clampInt(r.delay_warning_minutes, 20, 5, 480),
     enableOperationalStages: r.enable_operational_stages !== false,
     defaultQueueSort: VALID_SORT_MODES.has(rawSort) ? rawSort : 'arrival_then_appointment',
     requireCancelReason: Boolean(r.require_cancel_reason),
+    priorityOrderEnabled: r.priority_order_enabled !== false,
+    displayEnabled: r.display_enabled !== false,
+    displayWelcomeMessage: welcome,
+    displayRefreshSeconds: clampInt(r.display_refresh_seconds, 10, 5, 120),
+    displayPageSize: clampInt(r.display_page_size, 8, 2, 20),
+    displayPageIntervalSeconds: clampInt(r.display_page_interval_seconds, 8, 3, 60),
+    displayShowDoctor: r.display_show_doctor !== false,
+    displayShowRoom: r.display_show_room !== false,
+    displayShowStage: r.display_show_stage !== false,
+    displayAudioEnabled: r.display_audio_enabled !== false,
+    displayVoiceAnnouncement: r.display_voice_announcement !== false,
+    displayFullscreenHint: r.display_fullscreen_hint !== false,
+    doctorRooms: normalizeDoctorRooms(r.doctor_rooms),
     updatedByStaffId: r.updated_by_staff_id ? String(r.updated_by_staff_id) : undefined,
     updatedByStaffName: r.updated_by_staff_name ? String(r.updated_by_staff_name) : undefined,
     updatedAt: r.updated_at ? String(r.updated_at) : undefined,
@@ -180,18 +267,38 @@ export const mapQueueEntryRow = (r: Record<string, unknown>): QueueEntryRecord =
         : undefined,
   doctorId: r.doctor_id ? String(r.doctor_id) : undefined,
   doctorName: String(r.doctor_name || ''),
+  roomLabel: r.room_label ? String(r.room_label) : undefined,
   serviceName: r.service_name ? String(r.service_name) : undefined,
   appointmentDate: String(r.appointment_date || r.queue_date || ''),
   appointmentTime: r.appointment_time ? String(r.appointment_time) : undefined,
   bookingStatusSnapshot: String(r.booking_status_snapshot || 'confirmed'),
   primaryStatus: (r.primary_status as QueuePrimaryStatus) || 'تم الحجز',
   currentStage: (r.current_stage as QueueJourneyStage) || 'تم الحجز',
+  stageStatus: (r.stage_status as QueueStageStatus) || 'in_progress',
+  stageStatusReason: r.stage_status_reason ? String(r.stage_status_reason) : undefined,
+  stageStartedAt: r.stage_started_at ? String(r.stage_started_at) : undefined,
   priorityLevel: normalizePriorityLevel(r.priority_level),
   priorityReason: r.priority_reason ? String(r.priority_reason) : undefined,
   isCalled: Boolean(r.is_called),
   calledAt: r.called_at ? String(r.called_at) : undefined,
   calledByStaffId: r.called_by_staff_id ? String(r.called_by_staff_id) : undefined,
   calledByName: r.called_by_name ? String(r.called_by_name) : undefined,
+  callCount: Number(r.call_count || 0),
+  lastRecalledAt: r.last_recalled_at ? String(r.last_recalled_at) : undefined,
+  skippedAt: r.skipped_at ? String(r.skipped_at) : undefined,
+  skippedByStaffId: r.skipped_by_staff_id ? String(r.skipped_by_staff_id) : undefined,
+  skippedByName: r.skipped_by_name ? String(r.skipped_by_name) : undefined,
+  skipReason: r.skip_reason ? String(r.skip_reason) : undefined,
+  skipCount: Number(r.skip_count || 0),
+  examStartedAt: r.exam_started_at ? String(r.exam_started_at) : undefined,
+  dilationStartedAt: r.dilation_started_at ? String(r.dilation_started_at) : undefined,
+  dilationDurationMinutes:
+    r.dilation_duration_minutes !== null &&
+    r.dilation_duration_minutes !== undefined &&
+    Number.isFinite(Number(r.dilation_duration_minutes))
+      ? Number(r.dilation_duration_minutes)
+      : undefined,
+  clinicalPrepNote: r.clinical_prep_note ? String(r.clinical_prep_note) : undefined,
   arrivedAt: r.arrived_at ? String(r.arrived_at) : undefined,
   arrivedByStaffId: r.arrived_by_staff_id ? String(r.arrived_by_staff_id) : undefined,
   arrivedByName: r.arrived_by_name ? String(r.arrived_by_name) : undefined,
@@ -223,6 +330,9 @@ export const mapJourneyEventRow = (r: Record<string, unknown>): QueueJourneyEven
   toPrimaryStatus: String(r.to_primary_status || ''),
   fromStage: r.from_stage ? String(r.from_stage) : undefined,
   toStage: String(r.to_stage || ''),
+  stageStatus: r.stage_status ? (String(r.stage_status) as QueueStageStatus) : undefined,
+  oldValue: r.old_value ? String(r.old_value) : undefined,
+  newValue: r.new_value ? String(r.new_value) : undefined,
   actorStaffId: r.actor_staff_id ? String(r.actor_staff_id) : undefined,
   actorStaffName: String(r.actor_staff_name || 'موظف'),
   notes: r.notes ? String(r.notes) : undefined,
@@ -266,13 +376,31 @@ export async function saveQueueSettings(
   const payload = {
     id: 1,
     auto_sync_today_bookings: settings.autoSyncTodayBookings ?? current.autoSyncTodayBookings,
-    delay_threshold_minutes: Math.min(
-      Math.max(Math.round(Number(settings.delayThresholdMinutes ?? current.delayThresholdMinutes)), 5),
-      480,
-    ),
+    delay_threshold_minutes: clampInt(settings.delayThresholdMinutes ?? current.delayThresholdMinutes, 30, 5, 480),
+    delay_warning_minutes: clampInt(settings.delayWarningMinutes ?? current.delayWarningMinutes, 20, 5, 480),
     enable_operational_stages: settings.enableOperationalStages ?? current.enableOperationalStages,
     default_queue_sort: settings.defaultQueueSort ?? current.defaultQueueSort,
     require_cancel_reason: settings.requireCancelReason ?? current.requireCancelReason,
+    priority_order_enabled: settings.priorityOrderEnabled ?? current.priorityOrderEnabled ?? true,
+    display_enabled: settings.displayEnabled ?? current.displayEnabled ?? true,
+    display_welcome_message:
+      (settings.displayWelcomeMessage ?? current.displayWelcomeMessage ?? DEFAULT_DISPLAY_WELCOME_MESSAGE).trim() ||
+      DEFAULT_DISPLAY_WELCOME_MESSAGE,
+    display_refresh_seconds: clampInt(settings.displayRefreshSeconds ?? current.displayRefreshSeconds, 10, 5, 120),
+    display_page_size: clampInt(settings.displayPageSize ?? current.displayPageSize, 8, 2, 20),
+    display_page_interval_seconds: clampInt(
+      settings.displayPageIntervalSeconds ?? current.displayPageIntervalSeconds,
+      8,
+      3,
+      60,
+    ),
+    display_show_doctor: settings.displayShowDoctor ?? current.displayShowDoctor ?? true,
+    display_show_room: settings.displayShowRoom ?? current.displayShowRoom ?? true,
+    display_show_stage: settings.displayShowStage ?? current.displayShowStage ?? true,
+    display_audio_enabled: settings.displayAudioEnabled ?? current.displayAudioEnabled ?? true,
+    display_voice_announcement: settings.displayVoiceAnnouncement ?? current.displayVoiceAnnouncement ?? true,
+    display_fullscreen_hint: settings.displayFullscreenHint ?? current.displayFullscreenHint ?? true,
+    doctor_rooms: normalizeDoctorRooms(settings.doctorRooms ?? current.doctorRooms),
     updated_by_staff_id: actor.userId || null,
     updated_by_staff_name: actor.name || 'مدير النظام',
     updated_at: new Date().toISOString(),
@@ -408,6 +536,9 @@ async function appendJourneyEvent(input: {
   toPrimaryStatus: string;
   fromStage?: string;
   toStage: string;
+  stageStatus?: QueueStageStatus;
+  oldValue?: string;
+  newValue?: string;
   actor: StaffActor;
   notes?: string;
   reason?: string;
@@ -449,6 +580,9 @@ async function appendJourneyEvent(input: {
       to_primary_status: input.toPrimaryStatus,
       from_stage: input.fromStage || null,
       to_stage: input.toStage,
+      stage_status: input.stageStatus || null,
+      old_value: input.oldValue || null,
+      new_value: input.newValue || null,
       actor_staff_id: input.actor.userId || null,
       actor_staff_name: input.actor.name || 'موظف',
       notes: input.notes?.trim() || null,
@@ -769,7 +903,10 @@ export async function createOrGetQueueEntryFromBookingOrPatient(
     queueDate?: string;
     booking?: QueueBookingInput;
     patient?: PatientDemographicSummary;
+    walkInName?: string;
+    walkInPhone?: string;
     doctorName?: string;
+    roomLabel?: string;
     serviceName?: string;
     appointmentTime?: string;
     initialStatus?: QueuePrimaryStatus;
@@ -817,13 +954,31 @@ export async function createOrGetQueueEntryFromBookingOrPatient(
 
   const patient = input.patient;
   const resolvedPatientId = patient?.id || booking?.patientId;
-  const resolvedName = (patient?.fullName || booking?.patientName || '').trim();
-  const resolvedPhone = (patient?.phone || booking?.phone || '').trim();
+  const resolvedName = (patient?.fullName || booking?.patientName || input.walkInName || '').trim();
+  const resolvedPhone = (patient?.phone || booking?.phone || input.walkInPhone || '').trim();
   if (!resolvedName || !resolvedPhone) {
     throw new Error('بيانات المريض أو الموعد غير مكتملة');
   }
 
   const queueDate = input.queueDate || booking?.date || cairoTodayStr();
+
+  // Prevent duplicate active walk-in entries for the same patient on the same visit date
+  if (!bookingId && resolvedPatientId) {
+    const { data: sameDayRows } = await supabase
+      .from('patient_queue_entries' as any)
+      .select('id, primary_status, doctor_name, queue_number')
+      .eq('queue_date', queueDate)
+      .eq('patient_id', resolvedPatientId);
+    const activeDupe = (Array.isArray(sameDayRows) ? sameDayRows : []).find(
+      (r: any) => r.primary_status === 'تم الحجز' || r.primary_status === 'وصل المريض',
+    ) as Record<string, unknown> | undefined;
+    if (activeDupe) {
+      throw new Error(
+        `المريض مسجل بالفعل اليوم برقم دور #${activeDupe.queue_number} (${activeDupe.primary_status}) ولا يمكن تكرار التسجيل لنفس الزيارة`,
+      );
+    }
+  }
+
   const queueNum = await getNextQueueNumberForDate(queueDate);
   const nowIso = new Date().toISOString();
   const isArrived = targetStatus === 'وصل المريض';
@@ -843,15 +998,20 @@ export async function createOrGetQueueEntryFromBookingOrPatient(
       patient?.fullAddress || booking?.address || formatPatientFullAddress(patient || {}) || null,
     patient_age: patient?.resolvedAge ?? booking?.age ?? null,
     doctor_name: (booking?.doctorName || input.doctorName || 'العيادة العامة').trim(),
+    room_label: input.roomLabel?.trim() || null,
     service_name: booking?.service || input.serviceName || 'كشف عيون',
     appointment_date: booking?.date || queueDate,
     appointment_time: booking?.time || input.appointmentTime || null,
     booking_status_snapshot: booking?.status || 'confirmed',
     primary_status: targetStatus,
     current_stage: targetStatus,
+    stage_status: 'in_progress',
+    stage_started_at: nowIso,
     priority_level: normalizePriorityLevel(input.priorityLevel),
     priority_reason: input.priorityReason?.trim() || null,
     is_called: false,
+    call_count: 0,
+    skip_count: 0,
     arrived_at: isArrived ? nowIso : null,
     arrived_by_staff_id: isArrived ? actor.userId || null : null,
     arrived_by_name: isArrived ? actor.name || 'موظف' : null,
@@ -1065,11 +1225,17 @@ export async function updateQueueOperationalStage(
   }
 
   const nowIso = new Date().toISOString();
+  const examStartUpdate =
+    nextStage === 'داخل الكشف' && !entry.examStartedAt ? { exam_started_at: nowIso } : {};
   const { data, error } = await supabase
     .from('patient_queue_entries' as any)
     .update({
       current_stage: nextStage,
+      stage_status: 'in_progress',
+      stage_status_reason: null,
+      stage_started_at: nowIso,
       is_called: IN_EXAM_STAGES.has(nextStage) ? false : entry.isCalled,
+      ...examStartUpdate,
       last_updated_by_staff_id: actor.userId || null,
       last_updated_by_name: actor.name || 'موظف',
       last_updated_at: nowIso,
@@ -1092,6 +1258,9 @@ export async function updateQueueOperationalStage(
     toPrimaryStatus: entry.primaryStatus,
     fromStage: entry.currentStage,
     toStage: nextStage,
+    stageStatus: 'in_progress',
+    oldValue: entry.currentStage,
+    newValue: nextStage,
     actor,
     notes: options?.notes,
     reason: options?.reason,
@@ -1100,6 +1269,114 @@ export async function updateQueueOperationalStage(
   });
 
   return updated;
+}
+
+export async function updateQueueStageStatus(
+  user: PermissionUser,
+  entry: QueueEntryRecord,
+  stageStatus: QueueStageStatus,
+  actor: StaffActor,
+  reason?: string,
+): Promise<QueueEntryRecord> {
+  if (
+    !hasQueuePermission(user, 'queue_manage_ordering') &&
+    !hasQueuePermission(user, 'queue_correct_status') &&
+    !hasQueuePermission(user, 'queue_mark_arrived')
+  ) {
+    throw new Error('ليس لديك صلاحية تحديث حالة المرحلة');
+  }
+  const cleanReason = reason?.trim() || '';
+  if ((stageStatus === 'skipped' || stageStatus === 'paused') && !cleanReason) {
+    throw new Error('يجب إدخال سبب واضح عند تخطي أو إيقاف المرحلة');
+  }
+  const nowIso = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('patient_queue_entries' as any)
+    .update({
+      stage_status: stageStatus,
+      stage_status_reason: cleanReason || null,
+      last_updated_by_staff_id: actor.userId || null,
+      last_updated_by_name: actor.name || 'موظف',
+      last_updated_at: nowIso,
+      updated_at: nowIso,
+    } as any)
+    .eq('id', entry.id)
+    .select()
+    .single();
+  if (error || !data) {
+    throw new Error(error?.message || 'تعذر تحديث حالة المرحلة');
+  }
+  const updated = mapQueueEntryRow(data as unknown as Record<string, unknown>);
+  await appendJourneyEvent({
+    queueEntryId: entry.id,
+    bookingId: entry.bookingId,
+    patientId: entry.patientId,
+    eventType: 'stage_status_change',
+    fromPrimaryStatus: entry.primaryStatus,
+    toPrimaryStatus: entry.primaryStatus,
+    fromStage: entry.currentStage,
+    toStage: entry.currentStage,
+    stageStatus,
+    oldValue: entry.stageStatus || 'in_progress',
+    newValue: stageStatus,
+    actor,
+    reason: cleanReason || undefined,
+    notes: `تغيير حالة المرحلة (${entry.currentStage})`,
+    occurredAt: nowIso,
+  }).catch(() => undefined);
+  return updated;
+}
+
+/** Staff-only eye-care prep & dilation drops timer helper (never exposed to /queue-display). */
+export async function updateQueueClinicalPrep(
+  user: PermissionUser,
+  entry: QueueEntryRecord,
+  payload: {
+    dilationStartedAt?: string | null;
+    dilationDurationMinutes?: number | null;
+    clinicalPrepNote?: string | null;
+    roomLabel?: string | null;
+  },
+  actor: StaffActor,
+): Promise<QueueEntryRecord> {
+  if (
+    !hasQueuePermission(user, 'queue_manage_ordering') &&
+    !hasQueuePermission(user, 'queue_mark_arrived') &&
+    !hasQueuePermission(user, 'queue_correct_status')
+  ) {
+    throw new Error('ليس لديك صلاحية تحديث بيانات التحضير السريري');
+  }
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = {
+    last_updated_by_staff_id: actor.userId || null,
+    last_updated_by_name: actor.name || 'موظف',
+    last_updated_at: nowIso,
+    updated_at: nowIso,
+  };
+  if (payload.dilationStartedAt !== undefined) patch.dilation_started_at = payload.dilationStartedAt;
+  if (payload.dilationDurationMinutes !== undefined) {
+    patch.dilation_duration_minutes =
+      payload.dilationDurationMinutes === null
+        ? null
+        : clampInt(payload.dilationDurationMinutes, 20, 1, 180);
+  }
+  if (payload.clinicalPrepNote !== undefined) {
+    patch.clinical_prep_note = payload.clinicalPrepNote?.trim() || null;
+  }
+  if (payload.roomLabel !== undefined) {
+    patch.room_label = payload.roomLabel?.trim() || null;
+  }
+
+  const { data, error } = await supabase
+    .from('patient_queue_entries' as any)
+    .update(patch as any)
+    .eq('id', entry.id)
+    .select()
+    .single();
+  if (error || !data) {
+    throw new Error(error?.message || 'تعذر حفظ بيانات التحضير');
+  }
+  return mapQueueEntryRow(data as unknown as Record<string, unknown>);
 }
 
 export async function updateQueueEntryPriority(
@@ -1117,6 +1394,7 @@ export async function updateQueueEntryPriority(
     throw new Error('ليس لديك صلاحية تعديل أولوية المريض في قائمة الانتظار');
   }
   const normalized = normalizePriorityLevel(priorityLevel);
+  const oldPriority = normalizePriorityLevel(entry.priorityLevel);
   const nowIso = new Date().toISOString();
   const cleanReason = priorityReason?.trim() || null;
 
@@ -1142,19 +1420,23 @@ export async function updateQueueEntryPriority(
     queueEntryId: entry.id,
     bookingId: entry.bookingId,
     patientId: entry.patientId,
-    eventType: 'note',
+    eventType: 'priority_change',
     fromPrimaryStatus: entry.primaryStatus,
     toPrimaryStatus: entry.primaryStatus,
     fromStage: entry.currentStage,
     toStage: entry.currentStage,
+    oldValue: QUEUE_PRIORITY_LABELS[oldPriority],
+    newValue: QUEUE_PRIORITY_LABELS[normalized],
     actor,
     reason: cleanReason || undefined,
-    notes: `تعديل أولوية الدور إلى: ${QUEUE_PRIORITY_LABELS[normalized]}`,
+    notes: `تعديل أولوية الدور من (${QUEUE_PRIORITY_LABELS[oldPriority]}) إلى (${QUEUE_PRIORITY_LABELS[normalized]})`,
     occurredAt: nowIso,
   }).catch(() => undefined);
 
   return updated;
 }
+
+const CALL_COOLDOWN_MS = 3000;
 
 export async function callNextPatientInQueue(
   user: PermissionUser,
@@ -1162,6 +1444,7 @@ export async function callNextPatientInQueue(
   actor: StaffActor,
   doctorFilter?: string,
   sortMode: QueueSortMode = 'priority_then_arrival',
+  options?: { roomLabel?: string; cooldownMs?: number },
 ): Promise<QueueEntryRecord | null> {
   if (!hasQueuePermission(user, 'queue_manage_ordering')) {
     throw new Error('ليس لديك صلاحية مناداة المريض التالي أو تعديل الترتيب');
@@ -1171,6 +1454,7 @@ export async function callNextPatientInQueue(
       (e) =>
         e.primaryStatus === 'وصل المريض' &&
         WAITING_QUEUE_STAGES.has(e.currentStage) &&
+        !e.isCalled &&
         (!doctorFilter || e.doctorName === doctorFilter),
     ),
     sortMode === 'appointment_time' || sortMode === 'queue_number'
@@ -1178,14 +1462,39 @@ export async function callNextPatientInQueue(
       : sortMode,
   );
 
-  const nextCandidate = waitingCandidates[0];
+  // Fallback to already-called waiting candidates only if no uncalled candidate exists
+  const fallbackCandidates =
+    waitingCandidates.length === 0
+      ? sortQueueEntries(
+          entries.filter(
+            (e) =>
+              e.primaryStatus === 'وصل المريض' &&
+              WAITING_QUEUE_STAGES.has(e.currentStage) &&
+              (!doctorFilter || e.doctorName === doctorFilter),
+          ),
+          sortMode === 'appointment_time' || sortMode === 'queue_number'
+            ? 'priority_then_arrival'
+            : sortMode,
+        )
+      : waitingCandidates;
+
+  const nextCandidate = fallbackCandidates[0];
   if (!nextCandidate) return null;
+
+  const cooldown = options?.cooldownMs ?? CALL_COOLDOWN_MS;
+  if (nextCandidate.calledAt && nextCandidate.isCalled && cooldown > 0) {
+    const elapsed = Date.now() - new Date(nextCandidate.calledAt).getTime();
+    if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < cooldown) {
+      throw new Error('تمت مناداة هذا الدور للتو — يرجى الانتظار لحظات قبل إعادة النداء');
+    }
+  }
 
   const nowIso = new Date().toISOString();
   const nextStage: QueueJourneyStage =
     nextCandidate.currentStage === 'وصل المريض' || nextCandidate.currentStage === 'تم التسجيل والاستقبال'
       ? 'في انتظار الطبيب'
       : nextCandidate.currentStage;
+  const nextCallCount = Number(nextCandidate.callCount || 0) + 1;
 
   const { data, error } = await supabase
     .from('patient_queue_entries' as any)
@@ -1194,7 +1503,11 @@ export async function callNextPatientInQueue(
       called_at: nowIso,
       called_by_staff_id: actor.userId || null,
       called_by_name: actor.name || 'موظف',
+      call_count: nextCallCount,
+      room_label: options?.roomLabel?.trim() || nextCandidate.roomLabel || null,
       current_stage: nextStage,
+      stage_status: 'in_progress',
+      stage_started_at: nextStage !== nextCandidate.currentStage ? nowIso : nextCandidate.stageStartedAt || nowIso,
       last_updated_by_staff_id: actor.userId || null,
       last_updated_by_name: actor.name || 'موظف',
       last_updated_at: nowIso,
@@ -1217,10 +1530,147 @@ export async function callNextPatientInQueue(
     toPrimaryStatus: nextCandidate.primaryStatus,
     fromStage: nextCandidate.currentStage,
     toStage: updated.currentStage,
+    stageStatus: 'in_progress',
     actor,
     notes: `مناداة الدور رقم ${nextCandidate.queueNumber}`,
     occurredAt: nowIso,
   });
+
+  return updated;
+}
+
+export async function recallQueueEntry(
+  user: PermissionUser,
+  entry: QueueEntryRecord,
+  actor: StaffActor,
+  options?: { roomLabel?: string; cooldownMs?: number },
+): Promise<QueueEntryRecord> {
+  if (!hasQueuePermission(user, 'queue_manage_ordering')) {
+    throw new Error('ليس لديك صلاحية إعادة مناداة الدور');
+  }
+  if (TERMINAL_PRIMARY_STATUSES.has(entry.primaryStatus) || entry.primaryStatus !== 'وصل المريض') {
+    throw new Error('يمكن إعادة المناداة فقط للمريض الحاضر داخل العيادة');
+  }
+  const cooldown = options?.cooldownMs ?? CALL_COOLDOWN_MS;
+  if (entry.calledAt && cooldown > 0) {
+    const elapsed = Date.now() - new Date(entry.calledAt).getTime();
+    if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < cooldown) {
+      throw new Error('تمت مناداة هذا الدور للتو — يرجى الانتظار بضع ثوانٍ قبل إعادة المناداة');
+    }
+  }
+  const nowIso = new Date().toISOString();
+  const nextCallCount = Number(entry.callCount || 0) + 1;
+
+  const { data, error } = await supabase
+    .from('patient_queue_entries' as any)
+    .update({
+      is_called: true,
+      called_at: nowIso,
+      last_recalled_at: nowIso,
+      called_by_staff_id: actor.userId || null,
+      called_by_name: actor.name || 'موظف',
+      call_count: nextCallCount,
+      room_label: options?.roomLabel?.trim() || entry.roomLabel || null,
+      last_updated_by_staff_id: actor.userId || null,
+      last_updated_by_name: actor.name || 'موظف',
+      last_updated_at: nowIso,
+      updated_at: nowIso,
+    } as any)
+    .eq('id', entry.id)
+    .select()
+    .single();
+  if (error || !data) {
+    throw new Error(error?.message || 'تعذر إعادة مناداة الدور');
+  }
+
+  const updated = mapQueueEntryRow(data as unknown as Record<string, unknown>);
+  await appendJourneyEvent({
+    queueEntryId: entry.id,
+    bookingId: entry.bookingId,
+    patientId: entry.patientId,
+    eventType: 'recalled',
+    fromPrimaryStatus: entry.primaryStatus,
+    toPrimaryStatus: entry.primaryStatus,
+    fromStage: entry.currentStage,
+    toStage: entry.currentStage,
+    oldValue: String(entry.callCount || 0),
+    newValue: String(nextCallCount),
+    actor,
+    notes: `إعادة مناداة الدور رقم ${entry.queueNumber} (المرة ${nextCallCount})`,
+    occurredAt: nowIso,
+  }).catch(() => undefined);
+
+  return updated;
+}
+
+export async function skipQueueEntry(
+  user: PermissionUser,
+  entry: QueueEntryRecord,
+  allDayEntries: QueueEntryRecord[],
+  actor: StaffActor,
+  reason: string,
+): Promise<QueueEntryRecord> {
+  if (!hasQueuePermission(user, 'queue_manage_ordering')) {
+    throw new Error('ليس لديك صلاحية تخطي الدور في قائمة الانتظار');
+  }
+  const cleanReason = reason.trim();
+  if (!cleanReason) {
+    throw new Error('يجب كتابة سبب واضح عند تخطي الدور');
+  }
+  if (entry.primaryStatus !== 'وصل المريض') {
+    throw new Error('يمكن تخطي الدور فقط للمرضى الحاضرين في قائمة الانتظار');
+  }
+
+  const maxOrder = allDayEntries.reduce(
+    (max, item) => (Number.isFinite(item.callOrder) && item.callOrder > max ? item.callOrder : max),
+    entry.callOrder,
+  );
+  const nextCallOrder = maxOrder + 1;
+  const nextSkipCount = Number(entry.skipCount || 0) + 1;
+  const nowIso = new Date().toISOString();
+
+  const { data, error } = await supabase
+    .from('patient_queue_entries' as any)
+    .update({
+      is_called: false,
+      call_order: nextCallOrder,
+      skipped_at: nowIso,
+      skipped_by_staff_id: actor.userId || null,
+      skipped_by_name: actor.name || 'موظف',
+      skip_reason: cleanReason,
+      skip_count: nextSkipCount,
+      stage_status: 'skipped',
+      stage_status_reason: cleanReason,
+      last_updated_by_staff_id: actor.userId || null,
+      last_updated_by_name: actor.name || 'موظف',
+      last_updated_at: nowIso,
+      updated_at: nowIso,
+    } as any)
+    .eq('id', entry.id)
+    .select()
+    .single();
+  if (error || !data) {
+    throw new Error(error?.message || 'تعذر تخطي الدور');
+  }
+
+  const updated = mapQueueEntryRow(data as unknown as Record<string, unknown>);
+  await appendJourneyEvent({
+    queueEntryId: entry.id,
+    bookingId: entry.bookingId,
+    patientId: entry.patientId,
+    eventType: 'skipped',
+    fromPrimaryStatus: entry.primaryStatus,
+    toPrimaryStatus: entry.primaryStatus,
+    fromStage: entry.currentStage,
+    toStage: entry.currentStage,
+    stageStatus: 'skipped',
+    oldValue: String(entry.callOrder),
+    newValue: String(nextCallOrder),
+    actor,
+    reason: cleanReason,
+    notes: `تخطي الدور رقم ${entry.queueNumber}`,
+    occurredAt: nowIso,
+  }).catch(() => undefined);
 
   return updated;
 }
@@ -1347,6 +1797,137 @@ export function formatSecondsArabic(seconds: number | null | undefined): string 
   return formatMinutesArabic(seconds / 60);
 }
 
+export function computeEntryExamDurationMinutes(
+  entry: QueueEntryRecord,
+  journeyEvents?: QueueJourneyEventRecord[],
+): number | null {
+  let startTs = entry.examStartedAt;
+  const entryEvents = (journeyEvents || [])
+    .filter((ev) => ev.queueEntryId === entry.id)
+    .sort((a, b) => new Date(a.occurredAt).getTime() - new Date(b.occurredAt).getTime());
+
+  if (!startTs) {
+    const startEv = entryEvents.find((ev) => ev.toStage === 'داخل الكشف');
+    startTs = startEv?.occurredAt;
+  }
+  if (!startTs) return null;
+
+  const startMs = new Date(startTs).getTime();
+  if (!Number.isFinite(startMs)) return null;
+
+  const leaveEv = entryEvents.find(
+    (ev) => ev.fromStage === 'داخل الكشف' && ev.toStage !== 'داخل الكشف' && new Date(ev.occurredAt).getTime() >= startMs,
+  );
+  const endTs = leaveEv?.occurredAt || entry.completedAt;
+  if (!endTs) return null;
+
+  const endMs = new Date(endTs).getTime();
+  if (!Number.isFinite(endMs) || endMs < startMs) return null;
+  return Math.round((endMs - startMs) / 60000);
+}
+
+export function computeQueueStageBreakdown(
+  entries: QueueEntryRecord[],
+  journeyEvents: QueueJourneyEventRecord[],
+): QueueStageStatsRow[] {
+  const stageCurrent = new Map<string, number>();
+  const stageDurations = new Map<string, number[]>();
+  const stageTransitions = new Map<string, number>();
+
+  for (const e of entries) {
+    stageCurrent.set(e.currentStage, (stageCurrent.get(e.currentStage) || 0) + 1);
+  }
+
+  for (const ev of journeyEvents) {
+    stageTransitions.set(ev.toStage, (stageTransitions.get(ev.toStage) || 0) + 1);
+    if (
+      ev.fromStage &&
+      ev.durationFromPreviousSeconds !== null &&
+      ev.durationFromPreviousSeconds !== undefined &&
+      ev.durationFromPreviousSeconds >= 0 &&
+      ev.durationFromPreviousSeconds <= 12 * 3600
+    ) {
+      const list = stageDurations.get(ev.fromStage) || [];
+      list.push(ev.durationFromPreviousSeconds / 60);
+      stageDurations.set(ev.fromStage, list);
+    }
+  }
+
+  const avg = (list: number[]): number | null =>
+    list.length === 0 ? null : Math.round((list.reduce((s, n) => s + n, 0) / list.length) * 10) / 10;
+
+  return QUEUE_JOURNEY_STAGES.filter(
+    (st) =>
+      (stageCurrent.get(st) || 0) > 0 ||
+      (stageTransitions.get(st) || 0) > 0 ||
+      (stageDurations.get(st)?.length || 0) > 0,
+  ).map((stage) => ({
+    stage,
+    currentCount: stageCurrent.get(stage) || 0,
+    transitionCount: stageTransitions.get(stage) || 0,
+    averageDurationMinutes: avg(stageDurations.get(stage) || []),
+  }));
+}
+
+export function computeQueuePeakHours(entries: QueueEntryRecord[]): QueuePeakHourRow[] {
+  const buckets = new Map<number, number>();
+  for (const e of entries) {
+    let hour: number | null = null;
+    if (e.arrivedAt) {
+      const d = new Date(e.arrivedAt);
+      if (Number.isFinite(d.getTime())) hour = d.getHours();
+    } else if (e.appointmentTime) {
+      const mins = parseFlexibleTimeToMinutes(e.appointmentTime);
+      if (mins !== null) hour = Math.floor(mins / 60);
+    }
+    if (hour !== null && hour >= 0 && hour <= 23) {
+      buckets.set(hour, (buckets.get(hour) || 0) + 1);
+    }
+  }
+  return Array.from(buckets.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([hour, count]) => ({
+      hour,
+      label: `${String(hour).padStart(2, '0')}:00`,
+      count,
+    }));
+}
+
+export function computeQueuePeriodComparison(
+  currentSummary: QueueStatisticsSummary,
+  previousSummary: QueueStatisticsSummary,
+  currentLabel: string,
+  previousLabel: string,
+): QueuePeriodComparison {
+  const makeMetric = (
+    label: string,
+    current: number | null | undefined,
+    previous: number | null | undefined,
+    unit?: string,
+  ) => {
+    const c = current ?? null;
+    const p = previous ?? null;
+    const delta = c !== null && p !== null ? Math.round((c - p) * 10) / 10 : null;
+    return { label, current: c, previous: p, delta, unit };
+  };
+
+  return {
+    currentLabel,
+    previousLabel,
+    metrics: [
+      makeMetric('إجمالي المرضى', currentSummary.totalAppointments, previousSummary.totalAppointments),
+      makeMetric('المرضى الذين حضروا', currentSummary.arrivedCount, previousSummary.arrivedCount),
+      makeMetric('الزيارات المكتملة', currentSummary.completedCount, previousSummary.completedCount),
+      makeMetric('لم يحضر', currentSummary.noShowCount, previousSummary.noShowCount),
+      makeMetric('الملغاة', currentSummary.cancelledCount, previousSummary.cancelledCount),
+      makeMetric('المتأخرون عن الحد', currentSummary.delayedCount, previousSummary.delayedCount),
+      makeMetric('متوسط الانتظار', currentSummary.averageWaitingMinutes, previousSummary.averageWaitingMinutes, 'د'),
+      makeMetric('متوسط مدة الزيارة', currentSummary.averageVisitDurationMinutes, previousSummary.averageVisitDurationMinutes, 'د'),
+      makeMetric('متوسط وقت الكشف', currentSummary.averageExamDurationMinutes ?? null, previousSummary.averageExamDurationMinutes ?? null, 'د'),
+    ],
+  };
+}
+
 export function computeQueueStatistics(
   entries: QueueEntryRecord[],
   journeyEvents: QueueJourneyEventRecord[],
@@ -1357,6 +1938,7 @@ export function computeQueueStatistics(
   const nowMs = nowDate.getTime();
   const waitSamples: number[] = [];
   const visitSamples: number[] = [];
+  const examSamples: number[] = [];
   const doctorBuckets = new Map<
     string,
     {
@@ -1366,8 +1948,10 @@ export function computeQueueStatistics(
       noShow: number;
       cancelled: number;
       waiting: number;
+      delayed: number;
       waits: number[];
       visits: number[];
+      exams: number[];
     }
   >();
 
@@ -1389,8 +1973,10 @@ export function computeQueueStatistics(
         noShow: 0,
         cancelled: 0,
         waiting: 0,
+        delayed: 0,
         waits: [],
         visits: [],
+        exams: [],
       });
     }
     const bucket = doctorBuckets.get(docKey)!;
@@ -1425,6 +2011,7 @@ export function computeQueueStatistics(
 
     if (isQueueEntryDelayed(e, delayThresholdMinutes, todayStr, nowDate)) {
       delayedCount += 1;
+      bucket.delayed += 1;
     }
 
     const waitMin = computeEntryWaitingMinutes(e, journeyEvents, nowMs);
@@ -1436,6 +2023,11 @@ export function computeQueueStatistics(
     if (visitMin !== null) {
       visitSamples.push(visitMin);
       bucket.visits.push(visitMin);
+    }
+    const examMin = computeEntryExamDurationMinutes(e, journeyEvents);
+    if (examMin !== null) {
+      examSamples.push(examMin);
+      bucket.exams.push(examMin);
     }
   }
 
@@ -1451,8 +2043,10 @@ export function computeQueueStatistics(
       noShowCount: b.noShow,
       cancelledCount: b.cancelled,
       currentlyWaitingCount: b.waiting,
+      delayedCount: b.delayed,
       averageWaitingMinutes: avg(b.waits),
       averageVisitDurationMinutes: avg(b.visits),
+      averageExamDurationMinutes: avg(b.exams),
     }))
     .sort((a, b) => b.totalAppointments - a.totalAppointments);
 
@@ -1469,7 +2063,86 @@ export function computeQueueStatistics(
     waitingSampleCount: waitSamples.length,
     averageVisitDurationMinutes: avg(visitSamples),
     visitDurationSampleCount: visitSamples.length,
+    averageExamDurationMinutes: avg(examSamples),
+    examDurationSampleCount: examSamples.length,
     byDoctor,
+    byStage: computeQueueStageBreakdown(entries, journeyEvents),
+    peakHours: computeQueuePeakHours(entries),
+  };
+}
+
+/**
+ * Fetches privacy-safe data for the standalone public waiting display (/queue-display).
+ * Calls the hardened SECURITY DEFINER RPC `get_public_queue_display` — NEVER reads
+ * `patient_queue_entries` or `patients` directly.
+ */
+export async function fetchPublicQueueDisplay(options?: {
+  limit?: number;
+  offset?: number;
+}): Promise<PublicQueueDisplayPayload> {
+  const safeLimit = clampInt(options?.limit, 8, 1, 50);
+  const safeOffset = Math.max(Math.floor(Number(options?.offset || 0)), 0);
+
+  const { data, error } = await supabase.rpc('get_public_queue_display' as any, {
+    _limit: safeLimit,
+    _offset: safeOffset,
+  });
+
+  if (error) {
+    throw new Error(error.message || 'تعذر تحميل بيانات شاشة الانتظار العامة');
+  }
+
+  const raw = (data || {}) as Record<string, any>;
+  const rawSettings = (raw.settings || {}) as Record<string, any>;
+  const rawStats = (raw.stats || {}) as Record<string, any>;
+  const rawPagination = (raw.pagination || {}) as Record<string, any>;
+
+  const sanitizeItem = (item: any): PublicQueueDisplayItem => ({
+    queueNumber: Number(item?.queue_number ?? item?.queueNumber ?? 0),
+    calledAt: item?.called_at ? String(item.called_at) : undefined,
+    callCount: item?.call_count !== undefined ? Number(item.call_count) : undefined,
+    doctorName: item?.doctor_name ? String(item.doctor_name) : undefined,
+    roomLabel: item?.room_label ? String(item.room_label) : undefined,
+    publicStage: item?.public_stage ? String(item.public_stage) : undefined,
+    isPriority: Boolean(item?.is_priority),
+  });
+
+  return {
+    displayEnabled: raw.display_enabled !== false,
+    queueDate: String(raw.queue_date || cairoTodayStr()),
+    serverTime: String(raw.server_time || new Date().toISOString()),
+    settings: {
+      welcomeMessage:
+        typeof rawSettings.welcome_message === 'string' && rawSettings.welcome_message.trim()
+          ? rawSettings.welcome_message.trim()
+          : DEFAULT_DISPLAY_WELCOME_MESSAGE,
+      refreshSeconds: clampInt(rawSettings.refresh_seconds, 10, 5, 120),
+      pageSize: clampInt(rawSettings.page_size, 8, 2, 20),
+      pageIntervalSeconds: clampInt(rawSettings.page_interval_seconds, 8, 3, 60),
+      showDoctor: rawSettings.show_doctor !== false,
+      showRoom: rawSettings.show_room !== false,
+      showStage: rawSettings.show_stage !== false,
+      audioEnabled: rawSettings.audio_enabled !== false,
+      voiceAnnouncement: rawSettings.voice_announcement !== false,
+      fullscreenHint: rawSettings.fullscreen_hint !== false,
+    },
+    stats: {
+      waitingCount: Number(rawStats.waiting_count || 0),
+      inProgressCount: Number(rawStats.in_progress_count || 0),
+      completedCount: Number(rawStats.completed_count || 0),
+      totalActiveCount: Number(rawStats.total_active_count || 0),
+    },
+    pagination: {
+      totalUpcoming: Number(rawPagination.total_upcoming || 0),
+      limit: Number(rawPagination.limit || safeLimit),
+      offset: Number(rawPagination.offset || safeOffset),
+    },
+    currentCalled: Array.isArray(raw.current_called)
+      ? raw.current_called.map(sanitizeItem).filter((i) => i.queueNumber > 0)
+      : [],
+    upcoming: Array.isArray(raw.upcoming)
+      ? raw.upcoming.map(sanitizeItem).filter((i) => i.queueNumber > 0)
+      : [],
   };
 }
 
@@ -1514,6 +2187,8 @@ export function buildQueuePrintReportHtml(
       <p style="font-size: 12px; color: #556677;">
         متوسط وقت الانتظار: <strong>${escapeHtml(formatMinutesArabic(summary.averageWaitingMinutes))}</strong>
         • متوسط مدة الزيارة: <strong>${escapeHtml(formatMinutesArabic(summary.averageVisitDurationMinutes))}</strong>
+        • متوسط وقت الكشف: <strong>${escapeHtml(formatMinutesArabic(summary.averageExamDurationMinutes))}</strong>
+        • المتأخرون عن الحد: <strong>${summary.delayedCount}</strong>
       </p>
       <table border="1" cellspacing="0" cellpadding="6" style="width: 100%; border-collapse: collapse; font-size: 11px; border-color: #DFEAF0;">
         <thead style="background: #F5FAFC;">

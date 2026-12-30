@@ -286,89 +286,18 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
   const [rawQueueEntries, setQueueEntries] = useState<MarketingQueueEntryLike[]>([]);
   const [rawBillingRecords, setBillingRecords] = useState<MarketingBillingLike[]>([]);
 
-  const isSpecificBranch = Boolean(selectedBranchId && selectedBranchId !== 'all');
-  const campaigns = useMemo(
-    () => (isSpecificBranch ? rawCampaigns.filter((c) => c.branchId === selectedBranchId) : rawCampaigns),
-    [isSpecificBranch, rawCampaigns, selectedBranchId],
-  );
+  const campaigns = rawCampaigns;
   const campaignIdSet = useMemo(() => new Set(campaigns.map((c) => c.id)), [campaigns]);
-  const channels = useMemo(
-    () => (isSpecificBranch ? rawChannels.filter((c) => campaignIdSet.has(c.campaignId)) : rawChannels),
-    [isSpecificBranch, rawChannels, campaignIdSet],
-  );
-  const creatives = useMemo(
-    () => (isSpecificBranch ? rawCreatives.filter((c) => campaignIdSet.has(c.campaignId)) : rawCreatives),
-    [isSpecificBranch, rawCreatives, campaignIdSet],
-  );
-  const leads = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawLeads.filter(
-            (l) => l.branchId === selectedBranchId || (!l.branchId && Boolean(l.campaignId && campaignIdSet.has(l.campaignId))),
-          )
-        : rawLeads,
-    [isSpecificBranch, rawLeads, selectedBranchId, campaignIdSet],
-  );
+  const channels = rawChannels;
+  const creatives = rawCreatives;
+  const leads = rawLeads;
   const leadIdSet = useMemo(() => new Set(leads.map((l) => l.id)), [leads]);
-  const followups = useMemo(
-    () => (isSpecificBranch ? rawFollowups.filter((f) => leadIdSet.has(f.leadId)) : rawFollowups),
-    [isSpecificBranch, rawFollowups, leadIdSet],
-  );
-  const performanceLogs = useMemo(
-    () => (isSpecificBranch ? rawPerformanceLogs.filter((p) => campaignIdSet.has(p.campaignId)) : rawPerformanceLogs),
-    [isSpecificBranch, rawPerformanceLogs, campaignIdSet],
-  );
-  const scopedBookingIdSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const b of allBookings) {
-      if (b.id) set.add(String(b.id));
-    }
-    return set;
-  }, [allBookings]);
-  const attributions = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawAttributions.filter(
-            (a) =>
-              Boolean(a.campaignId && campaignIdSet.has(a.campaignId)) ||
-              Boolean(a.bookingId && scopedBookingIdSet.has(String(a.bookingId))),
-          )
-        : rawAttributions,
-    [isSpecificBranch, rawAttributions, campaignIdSet, scopedBookingIdSet],
-  );
-  const messageDrafts = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawMessageDrafts.filter((d) => Boolean(d.campaignId && campaignIdSet.has(d.campaignId)))
-        : rawMessageDrafts,
-    [isSpecificBranch, rawMessageDrafts, campaignIdSet],
-  );
-  const queueEntries = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawQueueEntries.filter((q: any) =>
-            q.branch_id
-              ? q.branch_id === selectedBranchId
-              : q.branchId
-                ? q.branchId === selectedBranchId
-                : Boolean(q.bookingId && scopedBookingIdSet.has(String(q.bookingId))),
-          )
-        : rawQueueEntries,
-    [isSpecificBranch, rawQueueEntries, selectedBranchId, scopedBookingIdSet],
-  );
-  const billingRecords = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawBillingRecords.filter((b: any) =>
-            b.branch_id
-              ? b.branch_id === selectedBranchId
-              : b.branchId
-                ? b.branchId === selectedBranchId
-                : Boolean(b.bookingId && scopedBookingIdSet.has(String(b.bookingId))),
-          )
-        : rawBillingRecords,
-    [isSpecificBranch, rawBillingRecords, selectedBranchId, scopedBookingIdSet],
-  );
+  const followups = rawFollowups;
+  const performanceLogs = rawPerformanceLogs;
+  const attributions = rawAttributions;
+  const messageDrafts = rawMessageDrafts;
+  const queueEntries = rawQueueEntries;
+  const billingRecords = rawBillingRecords;
 
   const currencyLabel = useMemo(
     () => getCurrencyDisplayLabel(effectiveCurrency || settings.defaultCurrency),
@@ -866,13 +795,13 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
 
   const handleSaveCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (locations.length > 0 && !campForm.branchId) {
-      toast.error('يرجى تحديد الفرع للحملة التسويقية');
-      return;
-    }
     setSavingCampaign(true);
     try {
-      const selectedLoc = locations.find((l) => l.id === campForm.branchId);
+      const selectedLoc =
+        locations.find((l) => l.id === campForm.branchId) ||
+        locations.find((l) => l.isMain) ||
+        locations[0] ||
+        null;
       const selectedStaff = staffMembers.find((s) => s.user_id === campForm.responsibleStaffId);
       const selectedChannels = campForm.selectedChannelKeys.map((k) => {
         const meta = allSelectableChannelOptions.find((o) => o.key === k);
@@ -894,7 +823,7 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
         targetAudience: campForm.targetAudience,
         targetGovernorate: campForm.targetGovernorate,
         targetArea: campForm.targetArea,
-        branchId: campForm.branchId || null,
+        branchId: selectedLoc?.id || campForm.branchId || null,
         branchName: selectedLoc?.name || null,
         responsibleStaffId: campForm.responsibleStaffId || null,
         responsibleStaffName: selectedStaff?.name || null,
@@ -1164,10 +1093,6 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
 
   const handleSaveLead = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (locations.length > 0 && !leadForm.branchId) {
-      toast.error('يرجى تحديد الفرع للعميل المحتمل');
-      return;
-    }
     setSavingLead(true);
     try {
       const assignedStaff = staffMembers.find((s) => s.user_id === leadForm.responsibleStaffId);
@@ -1179,7 +1104,7 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
           inquiryDate: leadForm.inquiryDate,
           marketingSource: leadForm.marketingSource,
           campaignId: leadForm.campaignId || null,
-          branchId: leadForm.branchId || null,
+          branchId: leadForm.branchId || locations.find((l) => l.isMain)?.id || locations[0]?.id || null,
           interestedService: leadForm.interestedService || null,
           responsibleStaffId: leadForm.responsibleStaffId || null,
           responsibleStaffName: assignedStaff?.name || null,
@@ -1638,7 +1563,7 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
                       type="text"
                       value={campaignSearch}
                       onChange={(e) => setCampaignSearch(e.target.value)}
-                      placeholder="بحث بالاسم، الرمز، الفرع، الموظف..."
+                      placeholder="بحث بالاسم، الرمز، الموظف..."
                       className={`${inputClass} !pr-9 !py-2 text-xs`}
                     />
                   </div>
@@ -1704,7 +1629,7 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
                             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#556B7B]">
                               <span>الهدف: <strong className="text-[#172B3A]">{camp.objective === 'أخرى (مخصص)' && camp.customObjective ? camp.customObjective : camp.objective}</strong></span>
                               <span>المدة: <strong className="text-[#172B3A]">{camp.startDate}{camp.endDate ? ` ← ${camp.endDate}` : ' (مفتوحة)'}</strong></span>
-                              {camp.branchName && <span>الفرع: <strong className="text-[#172B3A]">{camp.branchName}</strong></span>}
+                              {camp.branchName && <span className="hidden" />}
                               {camp.responsibleStaffName && <span>المسؤول: <strong className="text-[#172B3A]">{camp.responsibleStaffName}</strong></span>}
                             </div>
                             <div className="flex flex-wrap gap-3 text-xs pt-1">
@@ -2518,19 +2443,6 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[10px] font-bold text-[#718394] mb-1">الفرع</label>
-                    <select
-                      value={reportFilters.branchId || ''}
-                      onChange={(e) => setReportFilters((p) => ({ ...p, branchId: e.target.value || undefined }))}
-                      className={`${inputClass} !py-1.5 text-xs`}
-                    >
-                      <option value="">الكل</option>
-                      {locations.map((loc) => (
-                        <option key={loc.id} value={loc.id}>{loc.name}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
                     <label className="block text-[10px] font-bold text-[#718394] mb-1">الموظف / الحالة</label>
                     <select
                       value={reportFilters.status || ''}
@@ -3033,20 +2945,6 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-bold text-[#718394] mb-1">
-                  {locations.length > 0 ? 'الفرع *' : 'الفرع'}
-                </label>
-                <select
-                  value={campForm.branchId}
-                  onChange={(e) => setCampForm((p) => ({ ...p, branchId: e.target.value }))}
-                  className={inputClass}
-                  required={locations.length > 0}
-                >
-                  <option value="">-- اختر الفرع --</option>
-                  {locations.map((loc) => <option key={loc.id} value={loc.id}>{loc.name}</option>)}
-                </select>
-              </div>
-              <div>
                 <label className="block text-xs font-bold text-[#718394] mb-1">الموظف المسؤول</label>
                 <select value={campForm.responsibleStaffId} onChange={(e) => setCampForm((p) => ({ ...p, responsibleStaffId: e.target.value }))} className={inputClass}>
                   <option value="">غير محدد</option>
@@ -3351,24 +3249,6 @@ export const MarketingHub: React.FC<MarketingHubProps> = ({
                   {allSelectableChannelOptions.map((ch) => <option key={ch.key} value={ch.key}>{ch.label}</option>)}
                 </select>
               </div>
-              {locations.length > 0 && (
-                <div>
-                  <label className="block text-xs font-bold text-[#718394] mb-1">الفرع *</label>
-                  <select
-                    value={leadForm.branchId}
-                    onChange={(e) => setLeadForm((p) => ({ ...p, branchId: e.target.value }))}
-                    className={inputClass}
-                    required
-                  >
-                    <option value="">-- اختر الفرع --</option>
-                    {locations.map((loc) => (
-                      <option key={loc.id} value={loc.id}>
-                        {loc.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
               <div>
                 <label className="block text-xs font-bold text-[#718394] mb-1">الحملة التسويقية</label>
                 <select value={leadForm.campaignId} onChange={(e) => setLeadForm((p) => ({ ...p, campaignId: e.target.value }))} className={inputClass}>

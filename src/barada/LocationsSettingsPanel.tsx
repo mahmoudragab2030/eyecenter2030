@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Building2,
+  CalendarOff,
   Clock,
   Copy,
   Edit2,
@@ -9,7 +10,6 @@ import {
   Plus,
   Power,
   Save,
-  Stethoscope,
   Trash2,
   X,
 } from "lucide-react";
@@ -23,20 +23,33 @@ import {
   canManageClinicLocations,
   createClinicLocation,
   createDefaultWeeklySchedule,
-  deleteClinicLocation,
   formatLocationFullAddress,
   formatLocationWeeklySummary,
+  formatShiftsArabic,
   toggleClinicLocationActive,
   updateClinicLocation,
-  validateWeeklySchedule,
   type ClinicLocation,
   type ClinicLocationInput,
+  type LocationShift,
   type WeekdayKey,
   type WeeklySchedule,
 } from "./clinicLocations";
 import {
-  setBranchDoctors,
-  setBranchServices,
+  CLOSED_EXCEPTION_TYPES,
+  EXCEPTION_TYPE_LABELS_AR,
+  createScheduleException,
+  deleteScheduleException,
+  listScheduleExceptions,
+  toggleScheduleExceptionActive,
+  updateScheduleException,
+  validateScheduleException,
+  validateStrictWeeklySchedule,
+  type ScheduleException,
+  type ScheduleExceptionInput,
+  type ScheduleExceptionType,
+} from "./scheduleAvailability";
+import {
+  resolveMainBranch,
   type DoctorBranchAssignment,
   type ServiceBranchAssignment,
 } from "./branchService";
@@ -59,6 +72,7 @@ interface LocationsSettingsPanelProps {
   inputClass: string;
   cardClass: string;
   onLocationsChanged: () => Promise<void> | void;
+  onLocationSaved?: (location: ClinicLocation) => Promise<void> | void;
   doctors?: BranchDoctorOption[];
   services?: BranchServiceOption[];
   doctorAssignments?: DoctorBranchAssignment[];
@@ -66,7 +80,7 @@ interface LocationsSettingsPanelProps {
   onAssignmentsChanged?: () => Promise<void> | void;
 }
 
-const emptyLocationForm = (displayOrder = 100): ClinicLocationInput => ({
+const emptyLocationForm = (displayOrder = 1): ClinicLocationInput => ({
   name: "",
   governorate: "",
   city: "",
@@ -77,7 +91,7 @@ const emptyLocationForm = (displayOrder = 100): ClinicLocationInput => ({
   weeklySchedule: createDefaultWeeklySchedule(),
   displayOrder,
   branchCode: "",
-  isMain: false,
+  isMain: true,
   whatsappNumber: "",
   email: "",
   mapLocationUrl: "",
@@ -91,11 +105,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
   inputClass,
   cardClass,
   onLocationsChanged,
-  doctors = [],
-  services = [],
-  doctorAssignments = [],
-  serviceAssignments = [],
-  onAssignmentsChanged,
+  onLocationSaved,
 }) => {
   const canManage = canManageClinicLocations(currentUser);
 
@@ -103,28 +113,63 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
   const [editingLocation, setEditingLocation] = useState<ClinicLocation | null>(null);
   const [form, setForm] = useState<ClinicLocationInput>(() => emptyLocationForm());
   const [saving, setSaving] = useState(false);
-  const [togglingId, setTogglingId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [assigningBranchId, setAssigningBranchId] = useState<string | null>(null);
-  const [selectedDoctorIds, setSelectedDoctorIds] = useState<string[]>([]);
-  const [selectedServiceIds, setSelectedServiceIds] = useState<string[]>([]);
-  const [savingAssignments, setSavingAssignments] = useState(false);
 
-  const sortedLocations = useMemo(
-    () =>
-      [...(locations || [])].sort(
-        (a, b) =>
-          a.displayOrder - b.displayOrder || (a.createdAt || "").localeCompare(b.createdAt || ""),
-      ),
-    [locations],
-  );
+  // Copy-to-selected-days state
+  const [copySourceDay, setCopySourceDay] = useState<WeekdayKey | null>(null);
+  const [copyTargetDays, setCopyTargetDays] = useState<WeekdayKey[]>([]);
+
+  // Exceptional working hours / date overrides state
+  const [exceptions, setExceptions] = useState<ScheduleException[]>([]);
+  const [isExceptionFormOpen, setIsExceptionFormOpen] = useState(false);
+  const [editingExceptionId, setEditingExceptionId] = useState<string | null>(null);
+  const [savingException, setSavingException] = useState(false);
+  const [exceptionForm, setExceptionForm] = useState<ScheduleExceptionInput>({
+    locationId: null,
+    exceptionDate: "",
+    exceptionType: "holiday",
+    isClosed: true,
+    shifts: [{ start: "09:00", end: "17:00" }],
+    reason: "",
+    isActive: true,
+  });
+
+  const allLocations = useMemo(() => {
+    return [...(locations || [])].sort((a, b) => {
+      if (Boolean(a.isMain) !== Boolean(b.isMain)) return a.isMain ? -1 : 1;
+      return (a.displayOrder || 999) - (b.displayOrder || 999);
+    });
+  }, [locations]);
+
+  const singleLocation = useMemo(() => {
+    if (!allLocations.length) return null;
+    return resolveMainBranch(allLocations) || allLocations[0] || null;
+  }, [allLocations]);
+
+  const reloadExceptions = useCallback(async () => {
+    try {
+      const list = await listScheduleExceptions();
+      setExceptions(list);
+    } catch {
+      // Keep current list on transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!canManage) return;
+    void reloadExceptions();
+  }, [canManage, reloadExceptions]);
 
   if (!canManage) return null;
 
   const openAddForm = () => {
     setEditingLocation(null);
-    setForm(emptyLocationForm((sortedLocations.length + 1) * 10));
+    const nextOrder = allLocations.reduce((m, l) => Math.max(m, l.displayOrder || 0), 0) + 1;
+    const isFirst = allLocations.length === 0;
+    setForm({
+      ...emptyLocationForm(nextOrder),
+      isMain: isFirst,
+      isActive: true,
+    });
     setIsFormOpen(true);
   };
 
@@ -137,9 +182,9 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
       address: loc.address,
       phone: loc.phone || "",
       notes: loc.notes || "",
-      isActive: loc.isActive,
+      isActive: loc.isActive !== false,
       weeklySchedule: JSON.parse(JSON.stringify(loc.weeklySchedule)) as WeeklySchedule,
-      displayOrder: loc.displayOrder,
+      displayOrder: loc.displayOrder || 1,
       branchCode: loc.branchCode || "",
       isMain: Boolean(loc.isMain),
       whatsappNumber: loc.whatsappNumber || "",
@@ -153,40 +198,6 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
   const closeForm = () => {
     setIsFormOpen(false);
     setEditingLocation(null);
-  };
-
-  const openAssignmentsPanel = (loc: ClinicLocation) => {
-    if (assigningBranchId === loc.id) {
-      setAssigningBranchId(null);
-      return;
-    }
-    setAssigningBranchId(loc.id);
-    setSelectedDoctorIds(
-      doctorAssignments.filter((a) => a.branchId === loc.id).map((a) => a.doctorId),
-    );
-    setSelectedServiceIds(
-      serviceAssignments
-        .filter((a) => a.branchId === loc.id && a.isAvailable)
-        .map((a) => a.serviceId),
-    );
-  };
-
-  const handleSaveAssignments = async (loc: ClinicLocation) => {
-    setSavingAssignments(true);
-    try {
-      await Promise.all([
-        setBranchDoctors({ branchId: loc.id, doctorIds: selectedDoctorIds, actor }),
-        setBranchServices({ branchId: loc.id, serviceIds: selectedServiceIds, actor }),
-      ]);
-      toast.success(`تم حفظ تعيينات الأطباء والخدمات لفرع "${loc.name}"`);
-      setAssigningBranchId(null);
-      await onAssignmentsChanged?.();
-      await onLocationsChanged();
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "تعذر حفظ تعيينات الفرع");
-    } finally {
-      setSavingAssignments(false);
-    }
   };
 
   const toggleDayEnabled = (key: WeekdayKey) => {
@@ -281,6 +292,121 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
     toast.success(`تم نسخ فترات يوم ${WEEKDAY_LABELS_AR[sourceKey]} لجميع أيام العمل المفعلة`);
   };
 
+  const openCopyToSelected = (sourceKey: WeekdayKey) => {
+    if (copySourceDay === sourceKey) {
+      setCopySourceDay(null);
+      setCopyTargetDays([]);
+      return;
+    }
+    setCopySourceDay(sourceKey);
+    setCopyTargetDays([]);
+  };
+
+  const applyCopyToSelectedDays = (sourceKey: WeekdayKey) => {
+    if (copyTargetDays.length === 0) {
+      toast.error("يرجى اختيار يوم واحد على الأقل للنسخ إليه");
+      return;
+    }
+    setForm((prev) => {
+      const sourceShifts = prev.weeklySchedule[sourceKey]?.shifts || [];
+      const nextSchedule = { ...prev.weeklySchedule };
+      for (const target of copyTargetDays) {
+        if (target === sourceKey) continue;
+        nextSchedule[target] = {
+          enabled: true,
+          shifts: sourceShifts.map((s) => ({ ...s })),
+        };
+      }
+      return { ...prev, weeklySchedule: nextSchedule };
+    });
+    toast.success(
+      `تم نسخ فترات يوم ${WEEKDAY_LABELS_AR[sourceKey]} إلى ${copyTargetDays.length} يوم محدد`,
+    );
+    setCopySourceDay(null);
+    setCopyTargetDays([]);
+  };
+
+  const openAddExceptionForm = () => {
+    setEditingExceptionId(null);
+    setExceptionForm({
+      locationId: singleLocation?.id || null,
+      exceptionDate: "",
+      exceptionType: "holiday",
+      isClosed: true,
+      shifts: [{ start: "09:00", end: "17:00" }],
+      reason: "",
+      isActive: true,
+    });
+    setIsExceptionFormOpen(true);
+  };
+
+  const openEditExceptionForm = (exc: ScheduleException) => {
+    setEditingExceptionId(exc.id);
+    setExceptionForm({
+      locationId: exc.locationId || singleLocation?.id || null,
+      exceptionDate: exc.exceptionDate,
+      exceptionType: exc.exceptionType,
+      isClosed: exc.isClosed,
+      shifts: exc.shifts?.length ? exc.shifts.map((s) => ({ ...s })) : [{ start: "09:00", end: "17:00" }],
+      reason: exc.reason || "",
+      isActive: exc.isActive,
+    });
+    setIsExceptionFormOpen(true);
+  };
+
+  const handleSaveException = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const check = validateScheduleException(exceptionForm);
+    if (!check.ok) {
+      toast.error(check.message || "يرجى مراجعة بيانات الاستثناء");
+      return;
+    }
+    setSavingException(true);
+    try {
+      const payload: ScheduleExceptionInput = {
+        ...exceptionForm,
+        locationId: exceptionForm.locationId || singleLocation?.id || null,
+      };
+      if (editingExceptionId) {
+        await updateScheduleException(editingExceptionId, payload, actor.userId || null);
+        toast.success("تم تحديث الاستثناء بنجاح");
+      } else {
+        await createScheduleException(payload, actor.userId || null);
+        toast.success("تم حفظ الاستثناء بنجاح دون تعديل الجدول الأسبوعي المعتاد");
+      }
+      setIsExceptionFormOpen(false);
+      setEditingExceptionId(null);
+      await reloadExceptions();
+      await onLocationsChanged();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "تعذر حفظ الاستثناء");
+    } finally {
+      setSavingException(false);
+    }
+  };
+
+  const handleToggleException = async (exc: ScheduleException) => {
+    try {
+      await toggleScheduleExceptionActive(exc.id, !exc.isActive, actor.userId || null);
+      toast.success(!exc.isActive ? "تم تفعيل الاستثناء" : "تم تعطيل الاستثناء مؤقتاً");
+      await reloadExceptions();
+      await onLocationsChanged();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "تعذر تحديث حالة الاستثناء");
+    }
+  };
+
+  const handleDeleteException = async (exc: ScheduleException) => {
+    try {
+      await deleteScheduleException(exc.id);
+      toast.success("تم حذف الاستثناء");
+      await reloadExceptions();
+      await onLocationsChanged();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "تعذر حذف الاستثناء");
+    }
+  };
+
   const handleSaveLocation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.name.trim() || form.name.trim().length < 2) {
@@ -291,7 +417,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
       toast.error("يرجى إدخال العنوان التفصيلي للمكان");
       return;
     }
-    const scheduleValidation = validateWeeklySchedule(form.weeklySchedule);
+    const scheduleValidation = validateStrictWeeklySchedule(form.weeklySchedule, true);
     if (!scheduleValidation.ok) {
       toast.error(scheduleValidation.message || "يرجى مراجعة أيام وساعات العمل");
       return;
@@ -299,51 +425,69 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
 
     setSaving(true);
     try {
+      let savedLocation: ClinicLocation;
       if (editingLocation) {
-        await updateClinicLocation(editingLocation.id, form, actor, editingLocation);
-        toast.success(`تم تحديث بيانات ومواعيد "${form.name.trim()}" بنجاح`);
+        const payload: ClinicLocationInput = {
+          ...form,
+          isActive: editingLocation.isActive !== false,
+          isMain: Boolean(editingLocation.isMain),
+          displayOrder: editingLocation.displayOrder || 1,
+          branchSettings: {
+            ...(editingLocation.branchSettings || {}),
+            ...(form.branchSettings || {}),
+          },
+        };
+        savedLocation = await updateClinicLocation(
+          editingLocation.id,
+          payload,
+          actor,
+          editingLocation,
+        );
+        toast.success(`تم تحديث بيانات ومواعيد "${savedLocation.name}" بنجاح`);
+        if (savedLocation.isMain || allLocations.length <= 1) {
+          await onLocationSaved?.(savedLocation);
+        }
       } else {
-        await createClinicLocation(form, actor);
-        toast.success(`تمت إضافة المكان "${form.name.trim()}" بنجاح`);
+        const isFirst = allLocations.length === 0;
+        const nextOrder = allLocations.reduce((m, l) => Math.max(m, l.displayOrder || 0), 0) + 1;
+        const payload: ClinicLocationInput = {
+          ...form,
+          isActive: true,
+          isMain: isFirst,
+          displayOrder: nextOrder,
+          branchSettings: { ...(form.branchSettings || {}) },
+        };
+        savedLocation = await createClinicLocation(payload, actor);
+        toast.success(
+          isFirst
+            ? `تم حفظ بيانات المركز بنجاح`
+            : `تمت إضافة مكان العمل الجديد "${savedLocation.name}" إلى الأماكن الحالية بنجاح`,
+        );
+        if (isFirst) {
+          await onLocationSaved?.(savedLocation);
+        }
       }
       await onLocationsChanged();
       closeForm();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "حدث خطأ أثناء حفظ بيانات المكان");
+      toast.error(err instanceof Error ? err.message : "حدث خطأ أثناء حفظ بيانات المركز");
     } finally {
       setSaving(false);
     }
   };
 
-  const handleToggleActive = async (loc: ClinicLocation) => {
-    setTogglingId(loc.id);
+  const handleToggleLocationActive = async (loc: ClinicLocation) => {
+    const nextActive = !loc.isActive;
     try {
-      await toggleClinicLocationActive(loc.id, !loc.isActive, actor, loc);
+      await toggleClinicLocationActive(loc.id, nextActive, actor, loc);
       toast.success(
-        !loc.isActive
-          ? `تم تفعيل المكان "${loc.name}" لاستقبال الحجوزات الجديدة`
-          : `تم تعطيل المكان "${loc.name}" مع الاحتفاظ بسجلات الحجوزات السابقة`,
+        nextActive
+          ? `تم تفعيل "${loc.name}" للحجز بنجاح`
+          : `تم إيقاف "${loc.name}" مؤقتاً دون حذف بياناته`,
       );
       await onLocationsChanged();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "تعذر تغيير حالة المكان");
-    } finally {
-      setTogglingId(null);
-    }
-  };
-
-  const handleDelete = async (loc: ClinicLocation) => {
-    setDeletingId(loc.id);
-    try {
-      await deleteClinicLocation(loc.id, actor, loc);
-      toast.success(`تم حذف المكان "${loc.name}" بنجاح`);
-      setConfirmDeleteId(null);
-      await onLocationsChanged();
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "تعذر حذف المكان");
-      setConfirmDeleteId(null);
-    } finally {
-      setDeletingId(null);
+      toast.error(err instanceof Error ? err.message : "تعذر تحديث حالة مكان العمل");
     }
   };
 
@@ -355,21 +499,24 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
             <Building2 size={22} />
           </div>
           <div>
-            <h3 className="text-lg font-black text-[#172B3A]">أماكن تقديم الخدمة ومواعيد العمل</h3>
+            <h3 className="text-lg font-black text-[#172B3A]">أماكن العمل ومواعيد العمل</h3>
             <p className="text-xs font-medium text-[#718394]">
-              أضف الفروع والأماكن وحدد عنوان كل مكان وأيام وساعات عمله المستقلة لتظهر تلقائياً في
-              نظام الحجز
+              يمكنك إضافة أكثر من مكان عمل ومواعيد عمل مستقلة لتظهر تلقائياً للاختيار في نموذج
+              الحجز
             </p>
           </div>
         </div>
         {!isFormOpen && (
-          <button
-            type="button"
-            onClick={openAddForm}
-            className="fv-btn-primary px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2"
-          >
-            <Plus size={16} /> إضافة مكان جديد
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openAddForm}
+              className="fv-btn-primary px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2"
+            >
+              <Plus size={16} />{" "}
+              {singleLocation ? "إضافة مكان عمل ومواعيد جديدة" : "إضافة بيانات المركز"}
+            </button>
+          </div>
         )}
       </div>
 
@@ -387,7 +534,9 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
               )}
               {editingLocation
                 ? `تعديل بيانات: ${editingLocation.name}`
-                : "إضافة مكان تقديم خدمة جديد"}
+                : singleLocation
+                  ? "إضافة عنوان ومواعيد مركز جديدة"
+                  : "إعداد عنوان ومواعيد المركز الطبي"}
             </h4>
             <button
               type="button"
@@ -402,14 +551,14 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="text-xs font-bold text-[#718394] mb-1.5 block">
-                اسم المكان / الفرع *
+                اسم المركز *
               </label>
               <input
                 type="text"
                 value={form.name}
                 onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
                 className={inputClass}
-                placeholder="مثال: الفرع الرئيسي - الأقصر"
+                placeholder="مثال: مركز طب وجراحة العيون"
                 required
               />
             </div>
@@ -488,21 +637,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
 
             <div>
               <label className="text-xs font-bold text-[#718394] mb-1.5 block">
-                رمز الفرع (اختياري)
-              </label>
-              <input
-                type="text"
-                value={form.branchCode || ""}
-                onChange={(e) => setForm((p) => ({ ...p, branchCode: e.target.value.toUpperCase() }))}
-                className={`${inputClass} fv-mono text-left`}
-                dir="ltr"
-                placeholder="MAIN / BR-02"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs font-bold text-[#718394] mb-1.5 block">
-                واتساب الفرع (اختياري)
+                واتساب المركز (اختياري)
               </label>
               <input
                 type="tel"
@@ -516,7 +651,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
 
             <div>
               <label className="text-xs font-bold text-[#718394] mb-1.5 block">
-                البريد الإلكتروني للفرع (اختياري)
+                البريد الإلكتروني للمركز (اختياري)
               </label>
               <input
                 type="email"
@@ -524,11 +659,11 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                 onChange={(e) => setForm((p) => ({ ...p, email: e.target.value }))}
                 className={`${inputClass} fv-mono text-left`}
                 dir="ltr"
-                placeholder="branch@clinic.com"
+                placeholder="info@clinic.com"
               />
             </div>
 
-            <div>
+            <div className="md:col-span-2">
               <label className="text-xs font-bold text-[#718394] mb-1.5 block">
                 رابط الموقع على الخريطة (اختياري)
               </label>
@@ -544,7 +679,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
 
             <div>
               <label className="text-xs font-bold text-[#718394] mb-1.5 block">
-                ترويسة إيصال الفرع (إعداد مستقل)
+                ترويسة الإيصالات (اختياري)
               </label>
               <input
                 type="text"
@@ -556,7 +691,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                   }))
                 }
                 className={inputClass}
-                placeholder="مثال: فرع الأقصر - خدمة العملاء"
+                placeholder="مثال: مركز العيون - خدمة العملاء"
               />
             </div>
 
@@ -580,45 +715,6 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                 className={`${inputClass} fv-num`}
                 placeholder="تركه فارغاً لاستخدام الإعداد العام"
               />
-            </div>
-
-            <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-4 bg-white p-3.5 rounded-xl border border-[#DFEAF0]">
-              <div className="flex flex-wrap items-center gap-5">
-                <label className="flex items-center gap-2.5 cursor-pointer font-bold text-sm text-[#172B3A]">
-                  <input
-                    type="checkbox"
-                    checked={form.isActive}
-                    onChange={(e) => setForm((p) => ({ ...p, isActive: e.target.checked }))}
-                    className="w-4 h-4 accent-[#087F8C] rounded"
-                  />
-                  تفعيل هذا المكان لاستقبال الحجوزات
-                </label>
-                <label className="flex items-center gap-2.5 cursor-pointer font-bold text-sm text-[#1769AA]">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(form.isMain)}
-                    onChange={(e) => setForm((p) => ({ ...p, isMain: e.target.checked }))}
-                    className="w-4 h-4 accent-[#1769AA] rounded"
-                  />
-                  تحديد كفرع رئيسي
-                </label>
-              </div>
-              <div className="flex items-center gap-2">
-                <label className="text-xs font-bold text-[#718394]">ترتيب العرض:</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={999}
-                  value={form.displayOrder ?? 100}
-                  onChange={(e) =>
-                    setForm((p) => ({
-                      ...p,
-                      displayOrder: parseInt(e.target.value || "100", 10) || 100,
-                    }))
-                  }
-                  className="w-20 bg-[#F5FAFC] border border-[#DFEAF0] rounded-lg px-2.5 py-1.5 text-xs font-bold text-center fv-num"
-                />
-              </div>
             </div>
           </div>
 
@@ -668,7 +764,15 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                       </label>
 
                       {day.enabled && (
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openCopyToSelected(key)}
+                            className="text-[11px] font-bold text-[#087F8C] hover:underline flex items-center gap-1"
+                            title="نسخ فترات هذا اليوم لأيام محددة"
+                          >
+                            <Copy size={12} /> نسخ لأيام محددة
+                          </button>
                           <button
                             type="button"
                             onClick={() => copyDayShiftsToEnabledDays(key)}
@@ -687,6 +791,59 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {day.enabled && copySourceDay === key && (
+                      <div className="mt-3 p-3 rounded-xl bg-[#F5FAFC] border border-[#25B8C7]/35 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {WEEKDAY_KEYS.filter((tk) => tk !== key).map((tk) => {
+                            const checked = copyTargetDays.includes(tk);
+                            return (
+                              <label
+                                key={tk}
+                                className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer flex items-center gap-1.5 ${
+                                  checked
+                                    ? "bg-[#EBF8FA] border-[#087F8C] text-[#087F8C]"
+                                    : "bg-white border-[#DFEAF0] text-[#718394]"
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setCopyTargetDays((prev) =>
+                                      prev.includes(tk)
+                                        ? prev.filter((d) => d !== tk)
+                                        : [...prev, tk],
+                                    )
+                                  }
+                                  className="w-3.5 h-3.5 accent-[#087F8C]"
+                                />
+                                {WEEKDAY_LABELS_AR[tk]}
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => applyCopyToSelectedDays(key)}
+                            className="fv-btn-primary text-[11px] font-bold px-3 py-1.5 rounded-lg"
+                          >
+                            تطبيق النسخ
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCopySourceDay(null);
+                              setCopyTargetDays([]);
+                            }}
+                            className="text-[11px] font-bold text-[#718394] px-2.5 py-1.5 rounded-lg bg-white border border-[#DFEAF0]"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {day.enabled && (
                       <div className="mt-3 space-y-2 pr-6">
@@ -751,22 +908,20 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
         </form>
       )}
 
-      {sortedLocations.length === 0 ? (
+      {allLocations.length === 0 ? (
         <div className="bg-[#F5FAFC] border border-dashed border-[#DFEAF0] rounded-2xl p-6 text-center">
           <MapPin size={28} className="text-[#087F8C]/50 mx-auto mb-2" />
-          <p className="font-bold text-sm text-[#172B3A]">لم تتم إضافة أماكن مخصصة بعد</p>
+          <p className="font-bold text-sm text-[#172B3A]">لم يتم إعداد بيانات عنوان المركز بعد</p>
           <p className="text-xs text-[#718394] mt-1">
-            حالياً يعمل نظام الحجز بمواعيد العمل العامة أعلاه. عند إضافة مكان أو أكثر، سيظهر للمرضى
-            والموظفين لاختيار المكان والالتزام بأيام وساعات عمله.
+            حالياً يعمل نظام الحجز بمواعيد العمل العامة أعلاه. يمكنك إضافة مكان عمل وجدول عمله
+            الأسبوعي هنا.
           </p>
         </div>
       ) : (
         <div className="space-y-4">
-          {sortedLocations.map((loc) => {
+          {allLocations.map((loc) => {
             const fullAddress = formatLocationFullAddress(loc);
             const summary = formatLocationWeeklySummary(loc);
-            const isDeleting = deletingId === loc.id;
-            const isToggling = togglingId === loc.id;
 
             return (
               <div
@@ -774,7 +929,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                 className={`rounded-2xl border p-4 md:p-5 transition-all ${
                   loc.isActive
                     ? "bg-[#F5FAFC] border-[#DFEAF0]"
-                    : "bg-slate-50/80 border-slate-200 opacity-85"
+                    : "bg-[#F5FAFC]/60 border-[#DFEAF0]/70 opacity-80"
                 }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
@@ -782,13 +937,8 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <h4 className="font-black text-base text-[#172B3A]">{loc.name}</h4>
                       {loc.isMain && (
-                        <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full border bg-[#1769AA]/10 text-[#1769AA] border-[#1769AA]/20">
-                          الفرع الرئيسي
-                        </span>
-                      )}
-                      {loc.branchCode && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-md border bg-white text-[#087F8C] border-[#B8E6EC] fv-mono">
-                          {loc.branchCode}
+                        <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full border bg-[#EBF8FA] text-[#087F8C] border-[#B8E6EC]">
+                          المكان الرئيسي
                         </span>
                       )}
                       <span
@@ -798,7 +948,7 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                             : "bg-amber-50 text-amber-700 border-amber-200"
                         }`}
                       >
-                        {loc.isActive ? "مفعل للحجز" : "معطل (لا يقبل حجوزات جديدة)"}
+                        {loc.isActive ? "مفعل للحجز" : "متوقف مؤقتاً"}
                       </span>
                     </div>
                     <p className="text-xs font-bold text-[#718394] flex items-center gap-1.5">
@@ -811,33 +961,20 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                         <span dir="ltr">{loc.phone}</span>
                       </p>
                     )}
-                    <p className="text-[11px] font-bold text-[#718394]">
-                      الأطباء المعيّنون:{" "}
-                      <span className="text-[#172B3A] fv-num">
-                        {doctorAssignments.filter((a) => a.branchId === loc.id).length || "الكل"}
-                      </span>
-                      {" • "}
-                      الخدمات المتاحة:{" "}
-                      <span className="text-[#172B3A] fv-num">
-                        {serviceAssignments.filter((a) => a.branchId === loc.id && a.isAvailable).length || "الكل"}
-                      </span>
-                    </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {(doctors.length > 0 || services.length > 0) && (
-                      <button
-                        type="button"
-                        onClick={() => openAssignmentsPanel(loc)}
-                        className={`px-3 py-1.5 rounded-xl border font-bold text-xs flex items-center gap-1.5 ${
-                          assigningBranchId === loc.id
-                            ? "bg-[#087F8C] border-[#087F8C] text-white"
-                            : "bg-white border-[#DFEAF0] text-[#1769AA] hover:border-[#1769AA]"
-                        }`}
-                      >
-                        <Stethoscope size={14} /> الأطباء والخدمات
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleToggleLocationActive(loc)}
+                      className={`px-3 py-1.5 rounded-xl border font-bold text-xs flex items-center gap-1.5 ${
+                        loc.isActive
+                          ? "bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100"
+                          : "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
+                      }`}
+                    >
+                      <Power size={13} /> {loc.isActive ? "إيقاف مؤقت" : "تفعيل"}
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEditForm(loc)}
@@ -845,49 +982,6 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                     >
                       <Edit2 size={14} /> تعديل
                     </button>
-                    <button
-                      type="button"
-                      disabled={isToggling}
-                      onClick={() => handleToggleActive(loc)}
-                      className={`px-3 py-1.5 rounded-xl border font-bold text-xs flex items-center gap-1.5 transition-colors ${
-                        loc.isActive
-                          ? "bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100"
-                          : "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
-                      }`}
-                    >
-                      <Power size={14} />
-                      {loc.isActive ? "تعطيل" : "تفعيل"}
-                    </button>
-
-                    {confirmDeleteId === loc.id ? (
-                      <div className="flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1 rounded-xl">
-                        <span className="text-[11px] font-bold text-red-700">تأكيد الحذف؟</span>
-                        <button
-                          type="button"
-                          disabled={isDeleting}
-                          onClick={() => handleDelete(loc)}
-                          className="text-[11px] font-black text-red-700 hover:underline px-1"
-                        >
-                          {isDeleting ? "جاري..." : "نعم"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="text-[11px] font-bold text-[#718394] hover:underline px-1"
-                        >
-                          لا
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(loc.id)}
-                        className="p-2 rounded-xl bg-white border border-[#DFEAF0] text-red-600 hover:bg-red-50 hover:border-red-200"
-                        title="حذف المكان (إذا لم يكن مرتبطاً بحجوزات)"
-                      >
-                        <Trash2 size={15} />
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -912,101 +1006,310 @@ export const LocationsSettingsPanel: React.FC<LocationsSettingsPanelProps> = ({
                     </div>
                   )}
                 </div>
-
-                {assigningBranchId === loc.id && (
-                  <div className="mt-4 p-4 rounded-xl bg-white border border-[#1769AA]/30 space-y-4">
-                    <div className="flex items-center justify-between border-b border-[#DFEAF0] pb-2">
-                      <h5 className="font-black text-sm text-[#172B3A]">
-                        تعيين الأطباء والخدمات — {loc.name}
-                      </h5>
-                      <span className="text-[11px] font-medium text-[#718394]">
-                        عدم تحديد أي عنصر يُبقي جميع العناصر متاحة في الفرع
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <p className="text-xs font-black text-[#087F8C] mb-2">
-                          الأطباء المعيّنون ({selectedDoctorIds.length})
-                        </p>
-                        <div className="max-h-44 overflow-y-auto border border-[#DFEAF0] rounded-xl p-2 space-y-1">
-                          {doctors.map((doc) => (
-                            <label
-                              key={doc.id}
-                              className="flex items-center gap-2 p-1.5 rounded-lg hover:bg-[#F5FAFC] cursor-pointer text-xs font-bold text-[#172B3A]"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={selectedDoctorIds.includes(doc.id)}
-                                onChange={() =>
-                                  setSelectedDoctorIds((prev) =>
-                                    prev.includes(doc.id)
-                                      ? prev.filter((id) => id !== doc.id)
-                                      : [...prev, doc.id],
-                                  )
-                                }
-                                className="w-4 h-4 accent-[#087F8C]"
-                              />
-                              <span>{doc.name}</span>
-                              {doc.specialty && (
-                                <span className="text-[10px] text-[#718394]">({doc.specialty})</span>
-                              )}
-                            </label>
-                          ))}
-                        </div>
-                      </div>
-                      <div>
-                        <p className="text-xs font-black text-[#087F8C] mb-2">
-                          الخدمات المتاحة ({selectedServiceIds.length})
-                        </p>
-                        <div className="max-h-44 overflow-y-auto border border-[#DFEAF0] rounded-xl p-2 space-y-1">
-                          {services.map((srv) => (
-                            <label
-                              key={srv.id}
-                              className="flex items-center gap-2 p-1.5 rounded-lg hover:bg-[#F5FAFC] cursor-pointer text-xs font-bold text-[#172B3A]"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={selectedServiceIds.includes(srv.id)}
-                                onChange={() =>
-                                  setSelectedServiceIds((prev) =>
-                                    prev.includes(srv.id)
-                                      ? prev.filter((id) => id !== srv.id)
-                                      : [...prev, srv.id],
-                                  )
-                                }
-                                className="w-4 h-4 accent-[#087F8C]"
-                              />
-                              <span>{srv.title}</span>
-                            </label>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setAssigningBranchId(null)}
-                        className="px-4 py-2 rounded-xl border border-[#DFEAF0] bg-white text-[#718394] text-xs font-bold"
-                      >
-                        إلغاء
-                      </button>
-                      <button
-                        type="button"
-                        disabled={savingAssignments}
-                        onClick={() => void handleSaveAssignments(loc)}
-                        className="fv-btn-primary px-5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
-                      >
-                        <Save size={14} />
-                        {savingAssignments ? "جاري الحفظ..." : "حفظ التعيينات"}
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             );
           })}
         </div>
       )}
+
+      {/* Exceptional Working Hours, Official Holidays & Temporary Closures */}
+      <div className="mt-6 pt-6 border-t border-[#DFEAF0] space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="bg-[#087F8C]/10 p-2 rounded-xl text-[#087F8C]">
+              <CalendarOff size={18} />
+            </div>
+            <div>
+              <h4 className="font-black text-sm text-[#172B3A]">
+                الإجازات الاستثنائية وأيام العمل الخاصة
+              </h4>
+              <p className="text-[11px] text-[#718394] font-medium">
+                أضف إجازة رسمية أو إغلاقاً مؤقتاً أو يوم عمل استثنائياً دون تعديل الجدول الأسبوعي المعتاد
+              </p>
+            </div>
+          </div>
+          {!isExceptionFormOpen && (
+            <button
+              type="button"
+              onClick={openAddExceptionForm}
+              className="px-3.5 py-2 rounded-xl bg-white border border-[#DFEAF0] text-[#087F8C] hover:border-[#087F8C] font-bold text-xs flex items-center gap-1.5"
+            >
+              <Plus size={14} /> إضافة استثناء تاريخ
+            </button>
+          )}
+        </div>
+
+        {isExceptionFormOpen && (
+          <form
+            onSubmit={handleSaveException}
+            className="bg-[#F5FAFC] p-4 rounded-2xl border border-[#25B8C7]/40 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-[#DFEAF0] pb-2.5">
+              <h5 className="font-black text-xs text-[#172B3A]">
+                {editingExceptionId ? "تعديل استثناء التاريخ" : "إضافة إجازة أو يوم عمل استثنائي"}
+              </h5>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsExceptionFormOpen(false);
+                  setEditingExceptionId(null);
+                }}
+                className="p-1 rounded-lg text-[#718394] hover:bg-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs font-bold text-[#718394] mb-1 block">التاريخ *</label>
+                <input
+                  type="date"
+                  required
+                  value={exceptionForm.exceptionDate}
+                  onChange={(e) =>
+                    setExceptionForm((p) => ({ ...p, exceptionDate: e.target.value }))
+                  }
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#718394] mb-1 block">نوع الاستثناء *</label>
+                <select
+                  value={exceptionForm.exceptionType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as ScheduleExceptionType;
+                    const defaultClosed = CLOSED_EXCEPTION_TYPES.includes(nextType);
+                    setExceptionForm((p) => ({
+                      ...p,
+                      exceptionType: nextType,
+                      isClosed: defaultClosed,
+                      shifts: p.shifts?.length ? p.shifts : [{ start: "09:00", end: "17:00" }],
+                    }));
+                  }}
+                  className={inputClass}
+                >
+                  {(Object.keys(EXCEPTION_TYPE_LABELS_AR) as ScheduleExceptionType[]).map((t) => (
+                    <option key={t} value={t}>
+                      {EXCEPTION_TYPE_LABELS_AR[t]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#718394] mb-1 block">
+                  السبب / ملاحظة (اختياري)
+                </label>
+                <input
+                  type="text"
+                  value={exceptionForm.reason || ""}
+                  onChange={(e) => setExceptionForm((p) => ({ ...p, reason: e.target.value }))}
+                  className={inputClass}
+                  placeholder="مثال: إجازة رسمية / صيانة طارئة"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-[#172B3A]">
+                <input
+                  type="radio"
+                  name="exc-mode"
+                  checked={exceptionForm.isClosed}
+                  onChange={() => setExceptionForm((p) => ({ ...p, isClosed: true }))}
+                  className="accent-[#087F8C]"
+                />
+                مغلق بالكامل في هذا اليوم
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-[#172B3A]">
+                <input
+                  type="radio"
+                  name="exc-mode"
+                  checked={!exceptionForm.isClosed}
+                  onChange={() =>
+                    setExceptionForm((p) => ({
+                      ...p,
+                      isClosed: false,
+                      shifts: p.shifts?.length ? p.shifts : [{ start: "09:00", end: "17:00" }],
+                    }))
+                  }
+                  className="accent-[#087F8C]"
+                />
+                مفتوح بساعات عمل استثنائية
+              </label>
+            </div>
+
+            {!exceptionForm.isClosed && (
+              <div className="space-y-2 bg-white border border-[#DFEAF0] rounded-xl p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black text-[#172B3A]">فترات العمل الاستثنائية</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExceptionForm((p) => ({
+                        ...p,
+                        shifts: [...(p.shifts || []), { start: "17:00", end: "22:00" }],
+                      }))
+                    }
+                    className="text-[11px] font-bold bg-[#EBF8FA] text-[#087F8C] px-2.5 py-1 rounded-lg border border-[#B8E6EC] flex items-center gap-1"
+                  >
+                    <Plus size={12} /> إضافة فترة
+                  </button>
+                </div>
+                {(exceptionForm.shifts || []).map((sh: LocationShift, idx: number) => (
+                  <div key={idx} className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold text-[#718394]">فترة {idx + 1}:</span>
+                    <label className="text-[11px] font-bold text-[#718394]">من</label>
+                    <input
+                      type="time"
+                      required
+                      value={sh.start}
+                      onChange={(e) =>
+                        setExceptionForm((p) => ({
+                          ...p,
+                          shifts: p.shifts.map((item, i) =>
+                            i === idx ? { ...item, start: e.target.value } : item,
+                          ),
+                        }))
+                      }
+                      className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-lg px-2.5 py-1.5 text-xs font-bold text-[#172B3A] fv-num"
+                    />
+                    <label className="text-[11px] font-bold text-[#718394]">إلى</label>
+                    <input
+                      type="time"
+                      required
+                      value={sh.end}
+                      onChange={(e) =>
+                        setExceptionForm((p) => ({
+                          ...p,
+                          shifts: p.shifts.map((item, i) =>
+                            i === idx ? { ...item, end: e.target.value } : item,
+                          ),
+                        }))
+                      }
+                      className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-lg px-2.5 py-1.5 text-xs font-bold text-[#172B3A] fv-num"
+                    />
+                    {exceptionForm.shifts.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExceptionForm((p) => ({
+                            ...p,
+                            shifts: p.shifts.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        className="p-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsExceptionFormOpen(false);
+                  setEditingExceptionId(null);
+                }}
+                className="px-4 py-2 rounded-xl border border-[#DFEAF0] bg-white text-[#718394] font-bold text-xs"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={savingException}
+                className="fv-btn-primary px-5 py-2 rounded-xl font-black text-xs flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <Save size={14} />
+                {savingException ? "جاري الحفظ..." : editingExceptionId ? "حفظ التعديل" : "حفظ الاستثناء"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {exceptions.length === 0 ? (
+          <div className="bg-[#F5FAFC] border border-dashed border-[#DFEAF0] rounded-xl p-4 text-center text-xs text-[#718394] font-medium">
+            لا توجد إجازات استثنائية أو أيام عمل خاصة مسجلة حالياً.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {exceptions.map((exc) => (
+              <div
+                key={exc.id}
+                className={`rounded-xl border p-3.5 flex items-start justify-between gap-3 ${
+                  exc.isActive
+                    ? "bg-white border-[#DFEAF0]"
+                    : "bg-[#F5FAFC]/70 border-[#DFEAF0]/70 opacity-75"
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-black text-xs text-[#172B3A] fv-num">
+                      {exc.exceptionDate}
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                        exc.isClosed
+                          ? "bg-red-50 text-red-700 border-red-200"
+                          : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                      }`}
+                    >
+                      {EXCEPTION_TYPE_LABELS_AR[exc.exceptionType]}
+                    </span>
+                    {!exc.isActive && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 border border-slate-200">
+                        معطل
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] font-bold text-[#087F8C] fv-num">
+                    {exc.isClosed ? "مغلق بالكامل" : formatShiftsArabic(exc.shifts)}
+                  </p>
+                  {exc.reason && (
+                    <p className="text-[11px] text-[#718394] font-medium truncate">{exc.reason}</p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleException(exc)}
+                    className={`p-1.5 rounded-lg border ${
+                      exc.isActive
+                        ? "text-amber-600 border-amber-200 bg-amber-50 hover:bg-amber-100"
+                        : "text-emerald-600 border-emerald-200 bg-emerald-50 hover:bg-emerald-100"
+                    }`}
+                    title={exc.isActive ? "تعطيل مؤقت" : "تفعيل"}
+                  >
+                    <Power size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEditExceptionForm(exc)}
+                    className="p-1.5 rounded-lg border border-[#DFEAF0] text-[#087F8C] bg-white hover:border-[#087F8C]"
+                    title="تعديل"
+                  >
+                    <Edit2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteException(exc)}
+                    className="p-1.5 rounded-lg bg-red-50 text-red-600 border border-red-200 hover:bg-red-100"
+                    title="حذف"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

@@ -197,47 +197,10 @@ export const GeneralEvaluationHub: React.FC<GeneralEvaluationHubProps> = ({
   const [rawNonReturnReasons, setNonReturnReasons] = useState<NonReturnReasonRecord[]>([]);
   const [settings, setSettings] = useState<EvaluationSettingsRecord | null>(null);
 
-  const isSpecificBranch = Boolean(selectedBranchId && selectedBranchId !== 'all');
-  const evaluations = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawEvaluations.filter((e) => e.branchId === selectedBranchId)
-        : rawEvaluations,
-    [isSpecificBranch, rawEvaluations, selectedBranchId],
-  );
-  const complaints = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawComplaints.filter((c) => c.branchId === selectedBranchId)
-        : rawComplaints,
-    [isSpecificBranch, rawComplaints, selectedBranchId],
-  );
-  const branchEvaluationIdSet = useMemo(
-    () => new Set(evaluations.map((e) => e.id)),
-    [evaluations],
-  );
-  const branchComplaintIdSet = useMemo(
-    () => new Set(complaints.map((c) => c.dbId)),
-    [complaints],
-  );
-  const followups = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawFollowups.filter(
-            (f) =>
-              (f.complaintId && branchComplaintIdSet.has(f.complaintId)) ||
-              (f.evaluationId && branchEvaluationIdSet.has(f.evaluationId)),
-          )
-        : rawFollowups,
-    [isSpecificBranch, rawFollowups, branchComplaintIdSet, branchEvaluationIdSet],
-  );
-  const nonReturnReasons = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawNonReturnReasons.filter((r) => Boolean(r.evaluationId && branchEvaluationIdSet.has(r.evaluationId)))
-        : rawNonReturnReasons,
-    [isSpecificBranch, rawNonReturnReasons, branchEvaluationIdSet],
-  );
+  const evaluations = rawEvaluations;
+  const complaints = rawComplaints;
+  const followups = rawFollowups;
+  const nonReturnReasons = rawNonReturnReasons;
 
   // Filters
   const [filters, setFilters] = useState<EvaluationFilters>({

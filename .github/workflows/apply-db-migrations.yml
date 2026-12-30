@@ -1,12 +1,13 @@
 # Applies new database migrations (drizzle/migrations/*.sql) to the production Supabase
-# database whenever they reach main — including migrations Lovable writes, which Lovable
-# itself only applies to Lovable Cloud.
+# database whenever they reach main — including pre-migration safety backup, destructive
+# SQL detection, parameterized migration recording, and post-migration verification.
 #
 # Each file runs once, in name order, inside its own transaction. Applied files are recorded
 # in ops.applied_migrations; a file that fails stops the run and is retried on the next push.
 #
-# Needs one repository secret: PROD_DATABASE_URL = the Supabase "Session pooler" connection
-# string (Project → Connect → Session pooler), with the database password filled in.
+# Secrets:
+#   PROD_DATABASE_URL     – Supabase "Session pooler" connection string (required)
+#   BACKUP_ENCRYPTION_KEY – Optional AES-256 key to encrypt pre-migration backup artifact
 
 name: Apply DB migrations to production
 
@@ -15,6 +16,12 @@ on:
     branches: ["main"]
     paths: ["drizzle/migrations/**.sql"]
   workflow_dispatch:
+    inputs:
+      allow_destructive:
+        description: "Explicitly allow destructive SQL (DROP TABLE / DROP COLUMN / TRUNCATE)"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: prod-db-migrations
@@ -29,14 +36,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply pending migrations
+      - name: Check secrets
         env:
           DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
         run: |
-          set -euo pipefail
           if [ -z "${DATABASE_URL}" ]; then
             echo "::error::Secret PROD_DATABASE_URL is not set"; exit 1
           fi
+
+      - name: Detect pending migrations and scan for destructive SQL
+        id: scan
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          ALLOW_DESTRUCTIVE: ${{ github.event.inputs.allow_destructive || 'false' }}
+        run: |
+          set -euo pipefail
           PSQL="psql $DATABASE_URL -v ON_ERROR_STOP=1 -X -q"
 
           $PSQL -c "CREATE SCHEMA IF NOT EXISTS ops;
@@ -44,17 +58,108 @@ jobs:
                     ALTER TABLE ops.applied_migrations ENABLE ROW LEVEL SECURITY;"
 
           applied=$($PSQL -At -c "SELECT name FROM ops.applied_migrations")
-          count=0
+          pending=()
           for file in $(ls drizzle/migrations/*.sql | sort); do
             name=$(basename "$file")
             if grep -qxF "$name" <<< "$applied"; then continue; fi
-            echo "::group::Applying $name"
-            { cat "$file"; echo; echo "INSERT INTO ops.applied_migrations (name) VALUES ('$name');"; } | $PSQL -1 -f -
-            echo "::endgroup::"
-            count=$((count + 1))
+            pending+=("$file")
+            # Scan pending migration for potentially destructive DDL/DML statements
+            if grep -Eiq '\b(DROP[[:space:]]+TABLE|DROP[[:space:]]+COLUMN|TRUNCATE[[:space:]]+(TABLE[[:space:]]+)?[a-zA-Z0-9_."]+)\b' "$file"; then
+              if [ "$ALLOW_DESTRUCTIVE" != "true" ]; then
+                echo "::error::Destructive SQL detected in $name. Re-run manually with allow_destructive=true after taking an offline backup."
+                exit 1
+              fi
+              echo "::warning::Destructive SQL explicitly approved in $name."
+            fi
           done
 
+          echo "pending_count=${#pending[@]}" >> "$GITHUB_OUTPUT"
+          printf "%s\n" "${pending[@]}" > pending_migrations.txt
+          echo "Found ${#pending[@]} pending migration(s)."
+
+      - name: Create verified pre-migration backup
+        if: steps.scan.outputs.pending_count != '0'
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p pre-mig
+          major=$(psql "$DATABASE_URL" -Atc "SELECT current_setting('server_version_num')::int / 10000")
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "postgresql-client-$major" >/dev/null
+          PGBIN="/usr/lib/postgresql/$major/bin"
+
+          stamp=$(TZ=Africa/Cairo date +%Y-%m-%d_%H%M%S)
+          "$PGBIN/pg_dump" "$DATABASE_URL" -Fc --no-owner \
+            --schema=public --schema=ops \
+            --exclude-table-data=public.payment_gateway_secrets \
+            -f "pre-mig/pre-migration-${stamp}.dump"
+
+          "$PGBIN/pg_restore" -l "pre-mig/pre-migration-${stamp}.dump" | grep -q "TABLE DATA public bookings " || {
+            echo "::error::Pre-migration backup validation failed (missing bookings table data)."
+            exit 1
+          }
+
+          size=$(wc -c < "pre-mig/pre-migration-${stamp}.dump")
+          sha=$(sha256sum "pre-mig/pre-migration-${stamp}.dump" | awk '{print $1}')
+          echo "Pre-migration backup verified: ${size} bytes (SHA-256: ${sha:0:12}...)"
+
+          if [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 310000 -salt \
+              -in "pre-mig/pre-migration-${stamp}.dump" \
+              -out "pre-mig/pre-migration-${stamp}.dump.enc" \
+              -pass env:BACKUP_ENCRYPTION_KEY
+            rm -f "pre-mig/pre-migration-${stamp}.dump"
+            sha256sum "pre-mig/pre-migration-${stamp}.dump.enc" > "pre-mig/pre-migration-${stamp}.dump.enc.sha256"
+            echo "PRE_MIG_ENCRYPTED=true" >> "$GITHUB_ENV"
+          fi
+
+          psql "$DATABASE_URL" -X -q \
+            -v bsize="$size" -v bsha="$sha" <<'SQL' || true
+          SELECT CASE WHEN to_regprocedure('public.backup_record_run(text,text,text,text,bigint,bigint,integer,integer,text,text,jsonb,text,text)') IS NOT NULL THEN
+            public.backup_record_run('pre-migration', 'github-actions-pre-migration', 'success', NULL, :'bsize'::bigint, NULL, NULL, NULL, :'bsha', 'verified', '{}'::jsonb, NULL, 'apply-db-migrations')::text
+          ELSE 'skipped' END;
+          SQL
+
+      - name: Upload encrypted pre-migration backup artifact
+        if: steps.scan.outputs.pending_count != '0' && env.PRE_MIG_ENCRYPTED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pre-migration-backup-${{ github.run_id }}
+          path: pre-mig/
+          retention-days: 30
+
+      - name: Apply pending migrations (parameterized recording)
+        if: steps.scan.outputs.pending_count != '0'
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            name=$(basename "$file")
+            echo "::group::Applying $name"
+            {
+              cat "$file"
+              echo
+              echo "INSERT INTO ops.applied_migrations (name) VALUES (:'mig_name');"
+            } | psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v mig_name="$name" -X -q -1 -f -
+            echo "::endgroup::"
+            count=$((count + 1))
+          done < pending_migrations.txt
+
           if [ "$count" -gt 0 ]; then
-            $PSQL -c "NOTIFY pgrst, 'reload schema';"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -X -q -c "NOTIFY pgrst, 'reload schema';"
           fi
           echo "Applied $count new migration(s)."
+
+      - name: Clean up temporary files
+        if: always()
+        run: |
+          rm -rf pre-mig pending_migrations.txt || true

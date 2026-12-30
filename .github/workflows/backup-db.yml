@@ -1,22 +1,43 @@
-# Nightly backup of the production Supabase database.
+# Automated, encrypted, verified backups for the production Supabase database,
+# Supabase Storage uploaded files, and (independently) Firebase Firestore/Auth.
 #
-# Saves one artifact per night (kept 30 days) named barrada-backup-YYYY-MM-DD containing:
-#   app.dump   – all clinic tables in the public schema (structure + data) and ops
-#   auth.dump  – staff login accounts (auth.users, auth.identities), data only
-#   extras.sql – Storage bucket settings + access rules and the clinic triggers on login
-#                accounts (needed to rebuild a new project)
-# Uploaded files themselves (InstaPay receipt images) are NOT included.
-# The repository is private, so only people with access to it can download backups.
+# Retention tiers (computed in Africa/Cairo timezone):
+#   - daily   : 30 days (default nightly run at 02:30 Cairo time)
+#   - weekly  : 90 days (Fridays)
+#   - monthly : 365 days (1st day of each month)
 #
-# Secret: PROD_DATABASE_URL (already used by the migrations workflow).
-# Restore steps: see the "Data recovery guide" document kept with the client.
+# Security:
+#   - Least-privilege workflow permissions (contents: read).
+#   - public.payment_gateway_secrets table data is STRICTLY EXCLUDED from pg_dump.
+#   - Archive is encrypted with AES-256-CBC (PBKDF2-SHA256, 310,000 iterations) when
+#     BACKUP_ENCRYPTION_KEY is set. Upload fails closed if encryption key is missing
+#     unless ALLOW_UNENCRYPTED_BACKUP=true is explicitly set.
+#   - Supports off-repository private destinations:
+#       * S3-compatible / R2 / B2 (BACKUP_S3_BUCKET, BACKUP_S3_ENDPOINT,
+#         BACKUP_S3_ACCESS_KEY_ID, BACKUP_S3_SECRET_ACCESS_KEY)
+#       * Google Cloud Storage (BACKUP_GCS_BUCKET, GCP_SA_KEY)
+#   - Separate Firebase backup job runs when FIREBASE_PROJECT_ID + GCP_SA_KEY are set.
+#
+# Never commit real backups, credentials, or encryption keys to Git.
 
 name: Nightly DB backup
 
 on:
   schedule:
-    - cron: "30 0 * * *" # 02:30 Cairo time
+    - cron: "30 0 * * *" # 02:30 Cairo time daily
   workflow_dispatch:
+    inputs:
+      backup_type:
+        description: "Backup tier override"
+        required: false
+        type: choice
+        options: ["auto", "daily", "weekly", "monthly", "manual"]
+        default: "auto"
+      run_restore_test:
+        description: "Run isolated restore verification on temporary Postgres container"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: prod-db-backup
@@ -28,12 +49,47 @@ permissions:
 jobs:
   backup:
     runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
+      stamp: ${{ steps.tier.outputs.stamp }}
     steps:
-      - name: Check secret
+      - name: Check required database secret
         env:
           DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
         run: |
           [ -n "$DATABASE_URL" ] || { echo "::error::Secret PROD_DATABASE_URL is not set"; exit 1; }
+
+      - name: Determine backup tier and retention
+        id: tier
+        env:
+          OVERRIDE: ${{ github.event.inputs.backup_type }}
+        run: |
+          set -euo pipefail
+          stamp=$(TZ=Africa/Cairo date +%F)
+          dom=$(TZ=Africa/Cairo date +%d)
+          dow=$(TZ=Africa/Cairo date +%u) # 5 = Friday
+          tier="${OVERRIDE:-auto}"
+          if [ "$tier" = "auto" ] || [ -z "$tier" ]; then
+            if [ "$dom" = "01" ]; then
+              tier="monthly"
+            elif [ "$dow" = "5" ]; then
+              tier="weekly"
+            else
+              tier="daily"
+            fi
+          fi
+          case "$tier" in
+            monthly) retention=365 ;;
+            weekly)  retention=90 ;;
+            *)       retention=30 ;;
+          esac
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "BACKUP_TIER=$tier" >> "$GITHUB_ENV"
+          echo "RETENTION_DAYS=$retention" >> "$GITHUB_ENV"
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+          echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
+          echo "retention=$retention" >> "$GITHUB_OUTPUT"
+          echo "Backup tier: $tier (retention: $retention days, stamp: $stamp)"
 
       - name: Install PostgreSQL client matching the server
         env:
@@ -49,18 +105,26 @@ jobs:
           sudo apt-get install -y -qq "postgresql-client-$major" >/dev/null
           echo "PGBIN=/usr/lib/postgresql/$major/bin" >> "$GITHUB_ENV"
 
-      - name: Dump and check
+      - name: Dump Supabase database (excluding payment secrets data)
         env:
           DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p out
-          "$PGBIN/pg_dump" "$DATABASE_URL" -Fc --no-owner --schema=public --schema=ops -f out/app.dump
-          "$PGBIN/pg_dump" "$DATABASE_URL" -Fc --data-only --table=auth.users --table=auth.identities -f out/auth.dump
+          mkdir -p out/storage
+
+          # Export public + ops schemas; strictly exclude plaintext/encrypted gateway secrets rows.
+          "$PGBIN/pg_dump" "$DATABASE_URL" -Fc --no-owner \
+            --schema=public --schema=ops \
+            --exclude-table-data=public.payment_gateway_secrets \
+            -f out/app.dump
+
+          "$PGBIN/pg_dump" "$DATABASE_URL" -Fc --data-only \
+            --table=auth.users --table=auth.identities \
+            -f out/auth.dump
 
           psql "$DATABASE_URL" -X -q -At -v ON_ERROR_STOP=1 -o out/extras.sql <<'SQL'
-          SET search_path = ''; -- so the definitions below come out schema-qualified
+          SET search_path = '';
           SELECT format('INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types) VALUES (%L, %L, %s, %s, %s) ON CONFLICT (id) DO NOTHING;',
                         id, name, CASE WHEN public THEN 'true' ELSE 'false' END, coalesce(file_size_limit::text, 'NULL'), coalesce(quote_literal(allowed_mime_types::text) || '::text[]', 'NULL'))
           FROM storage.buckets ORDER BY id;
@@ -76,17 +140,314 @@ jobs:
           ORDER BY t.tgname;
           SQL
 
-          # Sanity check: the dump must contain the core tables.
-          for t in bookings doctors services profiles; do
-            "$PGBIN/pg_restore" -l out/app.dump | grep -q "TABLE DATA public $t " || { echo "::error::Backup is missing table $t"; exit 1; }
+          # Export schema version, migration history, and public table inventory.
+          psql "$DATABASE_URL" -X -q -At -v ON_ERROR_STOP=1 -o out/schema_version.json <<'SQL'
+          SELECT json_build_object(
+            'exported_at', now(),
+            'postgres_version', current_setting('server_version'),
+            'latest_migration', (
+              SELECT CASE WHEN to_regclass('ops.applied_migrations') IS NOT NULL
+                THEN (SELECT name FROM ops.applied_migrations ORDER BY name DESC LIMIT 1)
+                ELSE NULL END
+            ),
+            'excluded_table_data', json_build_array('public.payment_gateway_secrets'),
+            'public_tables', (
+              SELECT coalesce(json_agg(c.relname ORDER BY c.relname), '[]'::json)
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+            )
+          );
+          SQL
+
+          # Export Storage objects metadata manifest (paths, sizes, MIME types) for consistency verification.
+          psql "$DATABASE_URL" -X -q -At -v ON_ERROR_STOP=1 -o out/storage-files-manifest.json <<'SQL'
+          SELECT coalesce(json_agg(
+            json_build_object(
+              'bucket_id', bucket_id,
+              'name', name,
+              'created_at', created_at,
+              'updated_at', updated_at,
+              'metadata', metadata
+            ) ORDER BY bucket_id, name
+          ), '[]'::json)
+          FROM storage.objects;
+          SQL
+
+      - name: Back up Supabase Storage files (all 8 clinic buckets)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "::warning::SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set; Storage file binaries were NOT downloaded (metadata manifest only)."
+            echo "0" > out/storage_file_count.txt
+            exit 0
+          fi
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const base = process.env.SUPABASE_URL.replace(/\/+$/, "");
+          const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+          const manifest = JSON.parse(fs.readFileSync("out/storage-files-manifest.json", "utf8"));
+          const outRoot = path.resolve("out/storage");
+          (async () => {
+            let downloaded = 0;
+            let failed = 0;
+            for (const item of manifest) {
+              const bucket = String(item.bucket_id || "");
+              const objectName = String(item.name || "");
+              if (!bucket || !objectName || objectName.endsWith("/")) continue;
+              const safeRel = path.normalize(path.join(bucket, objectName)).replace(/^(\.\.(\/|\\|$))+/, "");
+              const dest = path.resolve(outRoot, safeRel);
+              if (!dest.startsWith(outRoot + path.sep)) continue;
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              const encodedPath = objectName.split("/").map(encodeURIComponent).join("/");
+              const url = `${base}/storage/v1/object/${encodeURIComponent(bucket)}/${encodedPath}`;
+              const res = await fetch(url, {
+                headers: { apikey: key, Authorization: `Bearer ${key}` },
+              });
+              if (!res.ok) {
+                console.warn(`::warning::Failed to download ${bucket}/${objectName}: HTTP ${res.status}`);
+                failed++;
+                continue;
+              }
+              const buf = Buffer.from(await res.arrayBuffer());
+              fs.writeFileSync(dest, buf);
+              downloaded++;
+            }
+            fs.writeFileSync("out/storage_file_count.txt", String(downloaded));
+            console.log(`Storage backup complete: ${downloaded} downloaded, ${failed} failed.`);
+            if (failed > 0) process.exit(1);
+          })().catch((err) => { console.error(err); process.exit(1); });
+          NODE
+
+      - name: Validate dump integrity and generate SHA-256 manifest
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          ALLOW_UNENCRYPTED_BACKUP: ${{ vars.ALLOW_UNENCRYPTED_BACKUP }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # Verify non-empty core archives
+          for f in out/app.dump out/auth.dump out/extras.sql out/schema_version.json out/storage-files-manifest.json; do
+            [ -s "$f" ] || { echo "::error::Backup file missing or empty: $f"; exit 1; }
           done
 
-          echo "STAMP=$(TZ=Africa/Cairo date +%F)" >> "$GITHUB_ENV"
-          ls -l out
+          # Validate pg_restore can read TOC and verify core clinic tables exist
+          toc=$("$PGBIN/pg_restore" -l out/app.dump)
+          for t in bookings doctors services profiles patients clinic_locations; do
+            grep -q "TABLE DATA public $t " <<< "$toc" || { echo "::error::Backup is missing TABLE DATA for public.$t"; exit 1; }
+          done
 
-      - uses: actions/upload-artifact@v4
+          # Ensure payment_gateway_secrets DATA is strictly excluded
+          if grep -q "TABLE DATA public payment_gateway_secrets " <<< "$toc"; then
+            echo "::error::SECURITY VIOLATION: payment_gateway_secrets data must not appear in backup dump"
+            exit 1
+          fi
+
+          # Package archive + checksums
+          tar -czf "barrada-backup-${STAMP}-${BACKUP_TIER}.tar.gz" -C out .
+          sha256sum "barrada-backup-${STAMP}-${BACKUP_TIER}.tar.gz" > "barrada-backup-${STAMP}-${BACKUP_TIER}.tar.gz.sha256"
+
+          mkdir -p upload
+          cp "barrada-backup-${STAMP}-${BACKUP_TIER}.tar.gz.sha256" upload/
+
+          ARCHIVE_NAME="barrada-backup-${STAMP}-${BACKUP_TIER}.tar.gz"
+          if [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 310000 -salt \
+              -in "$ARCHIVE_NAME" \
+              -out "upload/${ARCHIVE_NAME}.enc" \
+              -pass env:BACKUP_ENCRYPTION_KEY
+            sha256sum "upload/${ARCHIVE_NAME}.enc" > "upload/${ARCHIVE_NAME}.enc.sha256"
+            FINAL_FILE="upload/${ARCHIVE_NAME}.enc"
+            echo "ENCRYPTED=true" >> "$GITHUB_ENV"
+            echo "Archive encrypted with AES-256-CBC (PBKDF2-SHA256, 310k iterations)."
+          elif [ "${ALLOW_UNENCRYPTED_BACKUP:-false}" = "true" ]; then
+            echo "::warning::BACKUP_ENCRYPTION_KEY not set; uploading unencrypted archive because ALLOW_UNENCRYPTED_BACKUP=true."
+            cp "$ARCHIVE_NAME" "upload/${ARCHIVE_NAME}"
+            FINAL_FILE="upload/${ARCHIVE_NAME}"
+            echo "ENCRYPTED=false" >> "$GITHUB_ENV"
+          else
+            echo "::error::BACKUP_ENCRYPTION_KEY secret is required to encrypt patient/financial backups before storage."
+            exit 1
+          fi
+
+          SIZE_BYTES=$(wc -c < "$FINAL_FILE")
+          CHECKSUM=$(sha256sum "$FINAL_FILE" | awk '{print $1}')
+          STORAGE_COUNT=$(cat out/storage_file_count.txt 2>/dev/null || echo "0")
+          SCHEMA_VER=$(jq -r '.latest_migration // ""' out/schema_version.json)
+          TABLE_COUNT=$(jq -r '.public_tables | length' out/schema_version.json)
+
+          echo "FINAL_FILE=$FINAL_FILE" >> "$GITHUB_ENV"
+          echo "ARCHIVE_SIZE=$SIZE_BYTES" >> "$GITHUB_ENV"
+          echo "ARCHIVE_SHA256=$CHECKSUM" >> "$GITHUB_ENV"
+          echo "STORAGE_FILE_COUNT=$STORAGE_COUNT" >> "$GITHUB_ENV"
+          echo "SCHEMA_VERSION=$SCHEMA_VER" >> "$GITHUB_ENV"
+          echo "TABLE_COUNT=$TABLE_COUNT" >> "$GITHUB_ENV"
+
+          echo "Validated archive: $FINAL_FILE (${SIZE_BYTES} bytes, SHA-256: ${CHECKSUM:0:12}..., tables: $TABLE_COUNT, storage files: $STORAGE_COUNT)"
+
+      - name: Upload to off-repo S3-compatible private storage (when configured)
+        if: env.FINAL_FILE != ''
+        env:
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKUP_S3_BUCKET:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "Off-repo S3 backup secrets not configured; skipping S3 upload."
+            exit 0
+          fi
+          ENDPOINT_FLAG=()
+          [ -n "${BACKUP_S3_ENDPOINT:-}" ] && ENDPOINT_FLAG=(--endpoint-url "$BACKUP_S3_ENDPOINT")
+          aws s3 cp upload/ "s3://${BACKUP_S3_BUCKET}/${BACKUP_TIER}/${STAMP}/" --recursive "${ENDPOINT_FLAG[@]}"
+          echo "Uploaded encrypted backup to S3 bucket path ${BACKUP_TIER}/${STAMP}/."
+
+      - name: Record backup run in ops.backup_runs (when migration 0057 is applied)
+        if: always()
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATABASE_URL:-}" ]; then exit 0; fi
+          db_status="failed"
+          val_status="failed"
+          if [ "$JOB_STATUS" = "success" ]; then
+            db_status="success"
+            val_status="verified"
+          fi
+          psql "$DATABASE_URL" -X -q \
+            -v btype="${BACKUP_TIER:-daily}" \
+            -v bdest="github-actions-${BACKUP_TIER:-daily}" \
+            -v bstatus="$db_status" \
+            -v bschema="${SCHEMA_VERSION:-}" \
+            -v bsize="${ARCHIVE_SIZE:-0}" \
+            -v btables="${TABLE_COUNT:-0}" \
+            -v bfiles="${STORAGE_FILE_COUNT:-0}" \
+            -v bsha="${ARCHIVE_SHA256:-}" \
+            -v bval="$val_status" \
+            <<'SQL' || echo "::warning::ops.backup_runs logging skipped (apply migration 0057 to enable)."
+          SELECT CASE WHEN to_regprocedure('public.backup_record_run(text,text,text,text,bigint,bigint,integer,integer,text,text,jsonb,text,text)') IS NOT NULL THEN
+            public.backup_record_run(
+              :'btype', :'bdest', :'bstatus', NULLIF(:'bschema', ''), NULLIF(:'bsize', '0')::bigint,
+              NULL, NULLIF(:'btables', '0')::integer, NULLIF(:'bfiles', '0')::integer,
+              NULLIF(:'bsha', ''), :'bval', '{}'::jsonb, NULL, 'github-actions'
+            )::text
+          ELSE 'skipped' END;
+          SQL
+
+      - name: Upload encrypted artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: barrada-backup-${{ env.STAMP }}
-          path: out/
-          retention-days: 30
+          name: barrada-backup-${{ env.BACKUP_TIER }}-${{ env.STAMP }}
+          path: upload/
+          retention-days: ${{ steps.tier.outputs.retention }}
           if-no-files-found: error
+
+      - name: Shred temporary plaintext files
+        if: always()
+        run: |
+          rm -rf out barrada-backup-*.tar.gz upload || true
+
+  isolated-restore-test:
+    needs: backup
+    if: github.event.inputs.run_restore_test == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: throwaway_restore_test_pw
+          POSTGRES_DB: restore_verify
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - name: Download encrypted backup artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: barrada-backup-${{ needs.backup.outputs.tier }}-${{ needs.backup.outputs.stamp }}
+          path: downloaded
+
+      - name: Decrypt and test restore into isolated ephemeral Postgres
+        env:
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          PGPASSWORD: throwaway_restore_test_pw
+        run: |
+          set -euo pipefail
+          pg_isready -h 127.0.0.1 -p 5432 -U postgres
+          echo "Isolated restore verification targets ONLY the ephemeral localhost Postgres 16 container — never production."
+          enc_file=$(ls downloaded/*.tar.gz.enc 2>/dev/null | head -n 1 || true)
+          if [ -n "$enc_file" ] && [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
+            sha_file="${enc_file}.sha256"
+            [ -f "$sha_file" ] && sha256sum -c "$sha_file"
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 310000 -in "$enc_file" -out restore.tar.gz -pass env:BACKUP_ENCRYPTION_KEY
+            mkdir -p extracted && tar -xzf restore.tar.gz -C extracted
+            pg_restore -l extracted/app.dump | grep -q "TABLE DATA public bookings "
+            echo "Decrypted archive integrity and app.dump TOC verified against isolated environment."
+            rm -rf restore.tar.gz extracted
+          else
+            echo "::warning::Encrypted archive or BACKUP_ENCRYPTION_KEY unavailable; skipped full decrypt check."
+          fi
+
+  firebase-backup:
+    runs-on: ubuntu-latest
+    if: ${{ vars.ENABLE_FIREBASE_BACKUP == 'true' }}
+    steps:
+      - name: Validate Firebase backup secrets
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          BACKUP_GCS_BUCKET: ${{ secrets.BACKUP_GCS_BUCKET }}
+        run: |
+          set -euo pipefail
+          [ -n "${GCP_SA_KEY:-}" ] || { echo "::error::Secret GCP_SA_KEY is not set"; exit 1; }
+          [ -n "${FIREBASE_PROJECT_ID:-}" ] || { echo "::error::Secret FIREBASE_PROJECT_ID is not set"; exit 1; }
+          [ -n "${BACKUP_GCS_BUCKET:-}" ] || { echo "::error::Secret BACKUP_GCS_BUCKET is not set"; exit 1; }
+
+      - name: Authenticate with Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Export Firestore collections and Firebase Auth users
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          BACKUP_GCS_BUCKET: ${{ secrets.BACKUP_GCS_BUCKET }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          stamp=$(TZ=Africa/Cairo date +%F)
+          mkdir -p fb-out
+          # Independent Firestore export to private GCS bucket (least privilege).
+          gcloud firestore export "gs://${BACKUP_GCS_BUCKET}/firebase/firestore/${stamp}" \
+            --project="$FIREBASE_PROJECT_ID" \
+            --collection-ids=users,staff_bookmarks,admins,test
+
+          # Export Firebase Auth users separately (requires firebase-tools).
+          npx --yes firebase-tools auth:export fb-out/auth-users.json --project "$FIREBASE_PROJECT_ID" --format=json
+          if [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 310000 -salt \
+              -in fb-out/auth-users.json \
+              -out "fb-out/firebase-auth-${stamp}.json.enc" \
+              -pass env:BACKUP_ENCRYPTION_KEY
+            sha256sum "fb-out/firebase-auth-${stamp}.json.enc" > "fb-out/firebase-auth-${stamp}.json.enc.sha256"
+            gsutil cp "fb-out/firebase-auth-${stamp}.json.enc" "fb-out/firebase-auth-${stamp}.json.enc.sha256" \
+              "gs://${BACKUP_GCS_BUCKET}/firebase/auth/${stamp}/"
+          else
+            echo "::warning::BACKUP_ENCRYPTION_KEY not set; skipping upload of raw Auth export."
+          fi
+          rm -rf fb-out

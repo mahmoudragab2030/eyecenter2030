@@ -350,7 +350,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({
       return;
     }
 
-    const validation = validateOfferInput(form, { requireBranch: locations.length > 0 });
+    const validation = validateOfferInput(form, { requireBranch: false });
     if (!validation.valid) {
       toast.error(validation.error);
       return;
@@ -390,10 +390,11 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({
           ? Math.round(Number(form.discountPercentage))
           : calculateDiscountPercentage(offerPriceNum, originalPriceNum);
 
+      const defaultBranchId = (form.branchId || '').trim() || locations[0]?.id || null;
       const basePayload: Record<string, unknown> = {
         title: form.title.trim(),
         doctor_id: form.doctorId,
-        branch_id: (form.branchId || '').trim() || null,
+        branch_id: defaultBranchId,
         description: (form.description || '').trim() || null,
         offer_price: offerPriceNum,
         original_price: originalPriceNum,
@@ -733,9 +734,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({
 
   const filteredOffers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    const isSpecificBranch = Boolean(selectedBranchId && selectedBranchId !== 'all');
     return offers.filter((o) => {
-      if (isSpecificBranch && o.branchId !== selectedBranchId) return false;
       if (q) {
         const matchText =
           o.title.toLowerCase().includes(q) ||
@@ -752,7 +751,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({
       if (filterVisibility === 'hidden' && o.showOnHomepage) return false;
       return true;
     });
-  }, [offers, selectedBranchId, searchTerm, filterDoctorId, filterStatus, filterVisibility, todayStr]);
+  }, [offers, searchTerm, filterDoctorId, filterStatus, filterVisibility, todayStr]);
 
   const showForm = (editingOffer !== null && canEdit) || (editingOffer === null && canCreate);
   const currentPreviewUrl = previewObjectUrl || form.imageUrl || '';
@@ -825,24 +824,6 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {locations.length > 0 && (
-              <div>
-                <label className="text-xs font-bold text-[#718394] mb-1.5 block">الفرع *</label>
-                <select
-                  value={form.branchId || ''}
-                  onChange={(e) => setForm({ ...form, branchId: e.target.value })}
-                  className={inputClass}
-                  required
-                >
-                  <option value="">-- اختر الفرع --</option>
-                  {locations.map((loc) => (
-                    <option key={loc.id} value={loc.id}>
-                      {loc.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
 
             <div>
               <label className="text-xs font-bold text-[#718394] mb-1.5 block">عنوان العرض *</label>

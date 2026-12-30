@@ -8,6 +8,7 @@ import {
   readFallbackVideos,
 } from '@/barada/medicalVideos';
 import { DATA_RESTORED_EVENT } from '@/barada/backupClient';
+import { SCHEDULE_EXCEPTIONS_CHANGED_EVENT } from '@/barada/scheduleAvailability';
 
 // Public clinic content every visitor sees, signed in or not. The database is the only
 // source; `null` means "still loading".
@@ -20,6 +21,7 @@ export interface PublicSiteData {
   heroImages: any[] | null;
   partners: any[] | null;
   locations: any[] | null;
+  scheduleExceptions: any[] | null;
   doctorBranchAssignments: any[] | null;
   settings: any | null;
 }
@@ -33,6 +35,7 @@ type PublicTable =
   | 'heroImages'
   | 'partners'
   | 'locations'
+  | 'scheduleExceptions'
   | 'doctorBranchAssignments'
   | 'settings';
 
@@ -86,13 +89,15 @@ const fetchers: Record<PublicTable, () => Promise<any>> = {
     if (error) return [];
     return data ?? [];
   },
-  doctorBranchAssignments: async () => {
-    const { data, error } = await supabase
-      .from('doctor_branch_assignments' as any)
-      .select('*');
+  scheduleExceptions: async () => {
+    const { data, error } = await (supabase as any)
+      .from('clinic_schedule_exceptions')
+      .select('*')
+      .order('exception_date', { ascending: true });
     if (error) return [];
-    return Array.isArray(data) ? data : [];
+    return data ?? [];
   },
+  doctorBranchAssignments: async () => [],
   settings: async () =>
     (await supabase.from('app_settings_public').select('*').order('updated_at', { ascending: false }).limit(1).maybeSingle()).data ?? {},
 };
@@ -107,6 +112,7 @@ export function usePublicSiteData() {
     heroImages: null,
     partners: null,
     locations: null,
+    scheduleExceptions: null,
     doctorBranchAssignments: null,
     settings: null,
   });
@@ -133,7 +139,7 @@ export function usePublicSiteData() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'medical_videos' }, () => refresh('medicalVideos'))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'medical_video_categories' }, () => refresh('medicalVideoCategories'))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'clinic_locations' }, () => refresh('locations'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'doctor_branch_assignments' }, () => refresh('doctorBranchAssignments'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clinic_schedule_exceptions' }, () => refresh('scheduleExceptions'))
       .subscribe();
 
     const onFallbackChanged = () => {
@@ -145,10 +151,9 @@ export function usePublicSiteData() {
     };
     const onDoctorsChanged = () => {
       void refresh('doctors');
-      void refresh('doctorBranchAssignments');
     };
-    const onDoctorBranchesChanged = () => {
-      void refresh('doctorBranchAssignments');
+    const onScheduleExceptionsChanged = () => {
+      void refresh('scheduleExceptions');
     };
     const onDataRestored = () => {
       (Object.keys(fetchers) as PublicTable[]).forEach((tbl) => {
@@ -158,13 +163,14 @@ export function usePublicSiteData() {
     const onStorageSync = (e: StorageEvent) => {
       if (e.key === 'barada_mock_db_v1') {
         void refresh('doctors');
-        void refresh('doctorBranchAssignments');
+        void refresh('services');
+        void refresh('scheduleExceptions');
       }
     };
     window.addEventListener(OFFERS_CHANGED_EVENT, onFallbackChanged);
     window.addEventListener(MEDICAL_VIDEOS_CHANGED_EVENT, onVideosFallbackChanged);
     window.addEventListener('barada-doctors-changed', onDoctorsChanged);
-    window.addEventListener('barada-doctor-branches-changed', onDoctorBranchesChanged);
+    window.addEventListener(SCHEDULE_EXCEPTIONS_CHANGED_EVENT, onScheduleExceptionsChanged);
     window.addEventListener('barada-realtime-refresh', onDataRestored);
     window.addEventListener(DATA_RESTORED_EVENT, onDataRestored);
     window.addEventListener('storage', onStorageSync);
@@ -173,7 +179,7 @@ export function usePublicSiteData() {
       window.removeEventListener(OFFERS_CHANGED_EVENT, onFallbackChanged);
       window.removeEventListener(MEDICAL_VIDEOS_CHANGED_EVENT, onVideosFallbackChanged);
       window.removeEventListener('barada-doctors-changed', onDoctorsChanged);
-      window.removeEventListener('barada-doctor-branches-changed', onDoctorBranchesChanged);
+      window.removeEventListener(SCHEDULE_EXCEPTIONS_CHANGED_EVENT, onScheduleExceptionsChanged);
       window.removeEventListener('barada-realtime-refresh', onDataRestored);
       window.removeEventListener(DATA_RESTORED_EVENT, onDataRestored);
       window.removeEventListener('storage', onStorageSync);

@@ -31,3 +31,15 @@ dist-ssr
 *.sln
 *.sw?
 .env
+
+# Backup archives, dumps, checksums & credentials (NEVER commit real data)
+*.dump
+*.enc.json
+barrada-backup-*
+barada-backup-*
+firebase-backup-*
+SHA256SUMS
+*service-account*.json
+*.sql.gz
+backups/
+

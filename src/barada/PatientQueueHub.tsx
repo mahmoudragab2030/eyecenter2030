@@ -9,15 +9,18 @@ import {
   CheckCircle,
   Clock,
   Download,
+  Eye,
   FileSpreadsheet,
   Filter,
   History,
+  Monitor,
   Printer,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Settings,
+  SkipForward,
   UserCheck,
   UserPlus,
   Users,
@@ -35,6 +38,8 @@ import { cairoTodayStr } from './dateUtils';
 import { type PatientDemographicSummary } from './operationsPatientLink';
 import { type StaffActor } from './patientsService';
 import { hasAnyQueuePermission, hasQueuePermission, type PermissionUser } from './permissions';
+import { QueueClinicalTable } from './QueueClinicalTable';
+import { QueueDisplaySettingsCard } from './QueueDisplaySettingsCard';
 import {
   ACTIVE_CLINIC_STAGES,
   PRIMARY_VISIT_STATUSES,
@@ -44,6 +49,7 @@ import {
   callNextPatientInQueue,
   computeEntryVisitDurationMinutes,
   computeEntryWaitingMinutes,
+  computeQueuePeriodComparison,
   computeQueueStatistics,
   createOrGetQueueEntryFromBookingOrPatient,
   formatMinutesArabic,
@@ -53,13 +59,17 @@ import {
   loadQueueJourneyEvents,
   loadQueueSettings,
   lookupQueuePatientByCode,
+  recallQueueEntry,
   reorderQueueEntry,
   saveQueueSettings,
+  skipQueueEntry,
   sortQueueEntries,
   syncBookingsToQueue,
+  updateQueueClinicalPrep,
   updateQueueEntryPriority,
   updateQueueOperationalStage,
   updateQueuePrimaryStatus,
+  updateQueueStageStatus,
 } from './patientQueueService';
 import {
   IN_EXAM_STAGES,
@@ -69,16 +79,49 @@ import {
   QUEUE_PRIORITY_LABELS,
   QUEUE_PRIORITY_LEVELS,
   QUEUE_SORT_LABELS,
+  QUEUE_STAGE_STATUSES,
+  QUEUE_STAGE_STATUS_BADGES,
+  QUEUE_STAGE_STATUS_LABELS,
   TERMINAL_PRIMARY_STATUSES,
   type QueueBookingInput,
   type QueueEntryRecord,
+  type QueueEventType,
   type QueueJourneyEventRecord,
   type QueueJourneyStage,
   type QueuePrimaryStatus,
   type QueuePriorityLevel,
   type QueueSettingsRecord,
   type QueueSortMode,
+  type QueueStageStatus,
 } from './patientQueueTypes';
+
+const EVENT_TYPE_BADGES: Partial<Record<QueueEventType, { label: string; cls: string }>> = {
+  called_next: { label: 'مناداة', cls: 'bg-indigo-100 text-indigo-800' },
+  recalled: { label: 'إعادة مناداة', cls: 'bg-violet-100 text-violet-800' },
+  skipped: { label: 'تخطي الدور', cls: 'bg-orange-100 text-orange-800' },
+  priority_change: { label: 'تعديل أولوية', cls: 'bg-rose-100 text-rose-800' },
+  stage_status_change: { label: 'حالة مرحلة', cls: 'bg-sky-100 text-sky-800' },
+  correction: { label: 'تصحيح موثق', cls: 'bg-amber-100 text-amber-800' },
+};
+
+function shiftIsoDate(isoDate: string, daysDelta: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  if (!y || !m || !d) return isoDate;
+  const dt = new Date(Date.UTC(y, m - 1, d + daysDelta));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getPreviousDateRange(fromDate: string, toDate: string): { prevFrom: string; prevTo: string } {
+  const start = new Date(`${fromDate}T00:00:00Z`).getTime();
+  const end = new Date(`${toDate}T00:00:00Z`).getTime();
+  const spanDays = Number.isFinite(start) && Number.isFinite(end) && end >= start
+    ? Math.round((end - start) / 86400000) + 1
+    : 1;
+  return {
+    prevFrom: shiftIsoDate(fromDate, -spanDays),
+    prevTo: shiftIsoDate(fromDate, -1),
+  };
+}
 
 interface PatientQueueHubProps {
   currentUser: PermissionUser;
@@ -90,6 +133,7 @@ interface PatientQueueHubProps {
   cardClass: string;
   inputClass: string;
   onPrintReport: (title: string, html: string) => void;
+  onOpenPatientEmr?: (entry: QueueEntryRecord) => void;
 }
 
 type QueueHubSubTab = 'queue' | 'reports' | 'settings';
@@ -114,6 +158,7 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
   cardClass,
   inputClass,
   onPrintReport,
+  onOpenPatientEmr,
 }) => {
   const actor: StaffActor = useMemo(
     () => ({ userId: currentUserUuid || undefined, name: currentUserName || 'موظف' }),
@@ -147,26 +192,7 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
   const [rawEntries, setEntries] = useState<QueueEntryRecord[]>([]);
   const [journeyEvents, setJourneyEvents] = useState<QueueJourneyEventRecord[]>([]);
 
-  const isSpecificBranch = Boolean(selectedBranchId && selectedBranchId !== 'all');
-  const scopedBookingIdSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const b of allBookings || []) {
-      const dbId = (b as any).databaseId || (b as any).dbId || b.id;
-      if (dbId) set.add(String(dbId));
-    }
-    return set;
-  }, [allBookings]);
-  const entries = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawEntries.filter(
-            (e) =>
-              e.branchId === selectedBranchId ||
-              (!e.branchId && Boolean(e.bookingId && scopedBookingIdSet.has(String(e.bookingId)))),
-          )
-        : rawEntries,
-    [isSpecificBranch, rawEntries, selectedBranchId, scopedBookingIdSet],
-  );
+  const entries = rawEntries;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -190,9 +216,31 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
   const [lookupNotFound, setLookupNotFound] = useState(false);
   const [selectedBookingDbId, setSelectedBookingDbId] = useState('');
   const [manualDoctorName, setManualDoctorName] = useState('');
+  const [manualRoomLabel, setManualRoomLabel] = useState('');
+  const [walkInName, setWalkInName] = useState('');
+  const [walkInPhone, setWalkInPhone] = useState('');
   const [manualPriorityLevel, setManualPriorityLevel] = useState<QueuePriorityLevel>('normal');
   const [manualNotes, setManualNotes] = useState('');
   const [submittingLookup, setSubmittingLookup] = useState(false);
+
+  // Staff-only internal clinical prep & dilation timer panel toggle
+  const [showClinicalPanel, setShowClinicalPanel] = useState(false);
+
+  // Skip / Priority Change / Stage Status modals
+  const [skipModalEntry, setSkipModalEntry] = useState<QueueEntryRecord | null>(null);
+  const [skipReason, setSkipReason] = useState('');
+
+  const [priorityModal, setPriorityModal] = useState<{
+    entry: QueueEntryRecord;
+    nextPriority: QueuePriorityLevel;
+  } | null>(null);
+  const [priorityReason, setPriorityReason] = useState('');
+
+  const [stageStatusModal, setStageStatusModal] = useState<{
+    entry: QueueEntryRecord;
+    nextStageStatus: QueueStageStatus;
+  } | null>(null);
+  const [stageStatusReason, setStageStatusReason] = useState('');
 
   // Critical Action Confirmations & Audit Correction Modal
   const [confirmActionModal, setConfirmActionModal] = useState<{
@@ -212,22 +260,16 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
   const [journeyModalEvents, setJourneyModalEvents] = useState<QueueJourneyEventRecord[]>([]);
   const [journeyModalLoading, setJourneyModalLoading] = useState(false);
 
-  // Reports Date Range
+  // Reports Date Range & Period Comparison
   const [reportFromDate, setReportFromDate] = useState<string>(todayStr);
   const [reportToDate, setReportToDate] = useState<string>(todayStr);
+  const [comparePreviousPeriod, setComparePreviousPeriod] = useState(false);
   const [rawReportEntries, setReportEntries] = useState<QueueEntryRecord[]>([]);
   const [reportEvents, setReportEvents] = useState<QueueJourneyEventRecord[]>([]);
-  const reportEntries = useMemo(
-    () =>
-      isSpecificBranch
-        ? rawReportEntries.filter(
-            (e) =>
-              e.branchId === selectedBranchId ||
-              (!e.branchId && Boolean(e.bookingId && scopedBookingIdSet.has(String(e.bookingId)))),
-          )
-        : rawReportEntries,
-    [isSpecificBranch, rawReportEntries, selectedBranchId, scopedBookingIdSet],
-  );
+  const [rawPrevReportEntries, setPrevReportEntries] = useState<QueueEntryRecord[]>([]);
+  const [prevReportEvents, setPrevReportEvents] = useState<QueueJourneyEventRecord[]>([]);
+  const reportEntries = rawReportEntries;
+  const prevReportEntries = rawPrevReportEntries;
   const [reportLoading, setReportLoading] = useState(false);
 
   // Settings Form Draft
@@ -301,12 +343,27 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
       } else {
         setReportEvents([]);
       }
+
+      if (comparePreviousPeriod) {
+        const { prevFrom, prevTo } = getPreviousDateRange(reportFromDate, reportToDate);
+        const pRows = await loadQueueEntries({ fromDate: prevFrom, toDate: prevTo });
+        setPrevReportEntries(pRows);
+        if (pRows.length > 0) {
+          const pEvs = await loadQueueJourneyEvents({ queueEntryIds: pRows.map((r) => r.id) });
+          setPrevReportEvents(pEvs);
+        } else {
+          setPrevReportEvents([]);
+        }
+      } else {
+        setPrevReportEntries([]);
+        setPrevReportEvents([]);
+      }
     } catch (err: any) {
       toast.error(err?.message || 'تعذر تحميل تقارير قائمة الانتظار');
     } finally {
       setReportLoading(false);
     }
-  }, [canViewReports, reportFromDate, reportToDate]);
+  }, [canViewReports, reportFromDate, reportToDate, comparePreviousPeriod]);
 
   useEffect(() => {
     if (subTab === 'reports') {
@@ -538,6 +595,31 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
     [reportEntries, reportEvents, settings.delayThresholdMinutes, todayStr, nowDateObj],
   );
 
+  const periodComparison = useMemo(() => {
+    if (!comparePreviousPeriod) return null;
+    const prevSummary = computeQueueStatistics(
+      prevReportEntries,
+      prevReportEvents,
+      settings.delayThresholdMinutes,
+      todayStr,
+      nowDateObj,
+    );
+    const { prevFrom, prevTo } = getPreviousDateRange(reportFromDate, reportToDate);
+    const curLabel = reportFromDate === reportToDate ? reportFromDate : `${reportFromDate} - ${reportToDate}`;
+    const prevLabel = prevFrom === prevTo ? prevFrom : `${prevFrom} - ${prevTo}`;
+    return computeQueuePeriodComparison(reportSummary, prevSummary, curLabel, prevLabel);
+  }, [
+    comparePreviousPeriod,
+    prevReportEntries,
+    prevReportEvents,
+    reportSummary,
+    settings.delayThresholdMinutes,
+    todayStr,
+    nowDateObj,
+    reportFromDate,
+    reportToDate,
+  ]);
+
   const handleLookupPatientCode = async () => {
     setLookupNotFound(false);
     setLookupResult(null);
@@ -563,19 +645,28 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
 
   const handleSubmitLookupArrival = async () => {
     const selectedBooking = allBookings.find((b) => b.databaseId === selectedBookingDbId);
-    if (!selectedBooking && !lookupResult) {
-      toast.error('اختر موعداً قائماً أو ابحث بكود مريض مسجل');
+    const hasWalkIn = walkInName.trim().length > 0 && walkInPhone.trim().length > 0;
+    if (!selectedBooking && !lookupResult && !hasWalkIn) {
+      toast.error('اختر موعداً قائماً أو ابحث بكود مريض أو أدخل اسم وهاتف المريض الحاضر بدون حجز');
       return;
     }
+    const resolvedDoc =
+      selectedBooking?.doctorName || manualDoctorName || doctors[0]?.name || 'العيادة العامة';
+    const resolvedRoom =
+      manualRoomLabel.trim() || settings.doctorRooms?.[resolvedDoc] || undefined;
+
     setSubmittingLookup(true);
     try {
-      await createOrGetQueueEntryFromBookingOrPatient(
+      const savedEntry = await createOrGetQueueEntryFromBookingOrPatient(
         currentUser,
         {
           queueDate: selectedBooking?.date || queueDate,
           booking: selectedBooking,
           patient: lookupResult || undefined,
-          doctorName: selectedBooking?.doctorName || manualDoctorName || doctors[0]?.name || 'العيادة العامة',
+          walkInName: !selectedBooking && !lookupResult ? walkInName.trim() : undefined,
+          walkInPhone: !selectedBooking && !lookupResult ? walkInPhone.trim() : undefined,
+          doctorName: resolvedDoc,
+          roomLabel: resolvedRoom,
           serviceName: selectedBooking?.service || 'كشف عيون',
           appointmentTime: selectedBooking?.time,
           initialStatus: canMarkArrived ? 'وصل المريض' : 'تم الحجز',
@@ -590,9 +681,15 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
       setLookupResult(null);
       setLookupNotFound(false);
       setSelectedBookingDbId('');
+      setWalkInName('');
+      setWalkInPhone('');
+      setManualRoomLabel('');
       setManualPriorityLevel('normal');
       setManualNotes('');
       await fetchQueueData(false, false, true);
+      if (savedEntry.primaryStatus === 'وصل المريض' && onOpenPatientEmr) {
+        onOpenPatientEmr(savedEntry);
+      }
     } catch (err: any) {
       toast.error(err?.message || 'تعذر تسجيل المريض في قائمة الانتظار');
     } finally {
@@ -603,9 +700,12 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
   const handleMarkArrived = async (entry: QueueEntryRecord) => {
     setBusyId(entry.id);
     try {
-      await updateQueuePrimaryStatus(currentUser, entry, 'وصل المريض', actor);
+      const updated = await updateQueuePrimaryStatus(currentUser, entry, 'وصل المريض', actor);
       toast.success(`تم تسجيل وصول المريض: ${entry.patientName}`);
       await fetchQueueData(false, false, true);
+      if (onOpenPatientEmr) {
+        onOpenPatientEmr(updated);
+      }
     } catch (err: any) {
       toast.error(err?.message || 'تعذر تسجيل وصول المريض');
     } finally {
@@ -655,11 +755,27 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
     }
   };
 
-  const handlePriorityChange = async (entry: QueueEntryRecord, nextPriority: QueuePriorityLevel) => {
+  const handlePriorityChange = (entry: QueueEntryRecord, nextPriority: QueuePriorityLevel) => {
+    if ((entry.priorityLevel || 'normal') === nextPriority) return;
+    setPriorityReason('');
+    setPriorityModal({ entry, nextPriority });
+  };
+
+  const handleConfirmPriorityChange = async () => {
+    if (!priorityModal) return;
+    const { entry, nextPriority } = priorityModal;
     setBusyId(entry.id);
     try {
-      await updateQueueEntryPriority(currentUser, entry, nextPriority, actor);
+      await updateQueueEntryPriority(
+        currentUser,
+        entry,
+        nextPriority,
+        actor,
+        priorityReason.trim() || undefined,
+      );
       toast.success(`تم تحديث أولوية الدور إلى: ${QUEUE_PRIORITY_LABELS[nextPriority]}`);
+      setPriorityModal(null);
+      setPriorityReason('');
       await fetchQueueData(false, false, true);
     } catch (err: any) {
       toast.error(err?.message || 'تعذر تحديث أولوية الدور');
@@ -668,18 +784,102 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
     }
   };
 
+  const handleStageStatusChange = async (entry: QueueEntryRecord, nextStageStatus: QueueStageStatus) => {
+    if (nextStageStatus === 'skipped' || nextStageStatus === 'paused') {
+      setStageStatusReason('');
+      setStageStatusModal({ entry, nextStageStatus });
+      return;
+    }
+    setBusyId(entry.id);
+    try {
+      await updateQueueStageStatus(currentUser, entry, nextStageStatus, actor);
+      toast.success(`تم تحديث حالة المرحلة إلى: ${QUEUE_STAGE_STATUS_LABELS[nextStageStatus]}`);
+      await fetchQueueData(false, false, true);
+    } catch (err: any) {
+      toast.error(err?.message || 'تعذر تحديث حالة المرحلة');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmStageStatus = async () => {
+    if (!stageStatusModal) return;
+    if (!stageStatusReason.trim()) {
+      toast.error('يرجى إدخال سبب واضح عند تخطي أو إيقاف المرحلة');
+      return;
+    }
+    const { entry, nextStageStatus } = stageStatusModal;
+    setBusyId(entry.id);
+    try {
+      await updateQueueStageStatus(currentUser, entry, nextStageStatus, actor, stageStatusReason.trim());
+      toast.success(`تم تحديث حالة المرحلة إلى: ${QUEUE_STAGE_STATUS_LABELS[nextStageStatus]}`);
+      setStageStatusModal(null);
+      setStageStatusReason('');
+      await fetchQueueData(false, false, true);
+    } catch (err: any) {
+      toast.error(err?.message || 'تعذر تحديث حالة المرحلة');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRecall = async (entry: QueueEntryRecord) => {
+    setBusyId(entry.id);
+    try {
+      const roomLabel = entry.roomLabel || settings.doctorRooms?.[entry.doctorName] || undefined;
+      const recalled = await recallQueueEntry(currentUser, entry, actor, { roomLabel });
+      toast.success(`تمت إعادة مناداة الدور رقم #${recalled.queueNumber}`);
+      await fetchQueueData(false, false, true);
+    } catch (err: any) {
+      toast.error(err?.message || 'تعذر إعادة مناداة الدور');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmSkip = async () => {
+    if (!skipModalEntry) return;
+    if (!skipReason.trim()) {
+      toast.error('يجب إدخال سبب واضح لتخطي الدور');
+      return;
+    }
+    setBusyId(skipModalEntry.id);
+    try {
+      const skipped = await skipQueueEntry(currentUser, skipModalEntry, rawEntries, actor, skipReason.trim());
+      toast.success(`تم تخطي الدور رقم #${skipped.queueNumber} وتوثيق السبب`);
+      setSkipModalEntry(null);
+      setSkipReason('');
+      await fetchQueueData(false, false, true);
+    } catch (err: any) {
+      toast.error(err?.message || 'تعذر تخطي الدور');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleCallNext = async () => {
     try {
+      const docRoom = doctorFilter ? settings.doctorRooms?.[doctorFilter] : undefined;
       const called = await callNextPatientInQueue(
         currentUser,
         sortedEntries,
         actor,
         doctorFilter || undefined,
         runtimeQueueSort,
+        { roomLabel: docRoom },
       );
       if (!called) {
         toast.info('لا يوجد مرضى في قائمة الانتظار حالياً');
         return;
+      }
+      // Assign doctor's configured room if entry didn't have one yet
+      if (!called.roomLabel && settings.doctorRooms?.[called.doctorName]) {
+        await updateQueueClinicalPrep(
+          currentUser,
+          called,
+          { roomLabel: settings.doctorRooms[called.doctorName] },
+          actor,
+        ).catch(() => undefined);
       }
       toast.success(`تمت مناداة الدور رقم #${called.queueNumber}: ${called.patientName}`);
       await fetchQueueData(false, false, true);
@@ -864,6 +1064,27 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                 <UserPlus size={15} /> بحث بكود مريض / اختيار موعد
               </button>
             )}
+            <a
+              href="/queue-display"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-4 py-2.5 bg-[#0B1F35] hover:bg-[#102C48] text-white rounded-xl text-xs font-black flex items-center gap-2 transition-colors"
+            >
+              <Monitor size={15} /> فتح شاشة العرض العامة
+            </a>
+            {subTab === 'queue' && (
+              <button
+                type="button"
+                onClick={() => setShowClinicalPanel((v) => !v)}
+                className={`px-4 py-2.5 border rounded-xl text-xs font-bold flex items-center gap-2 transition-colors ${
+                  showClinicalPanel
+                    ? 'bg-teal-600 text-white border-teal-600'
+                    : 'bg-[#F5FAFC] border-[#DFEAF0] hover:border-[#087F8C] text-[#172B3A]'
+                }`}
+              >
+                <Eye size={15} /> مؤقت التوسيع والتحضير
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void fetchQueueData(true, true)}
@@ -1039,6 +1260,17 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
             </div>
           </div>
 
+          {showClinicalPanel && (
+            <QueueClinicalTable
+              entries={entries}
+              currentUser={currentUser}
+              actor={actor}
+              canEdit={canManageOrdering || canMarkArrived || canCorrectStatus}
+              nowTick={nowTick}
+              onUpdated={() => fetchQueueData(false, false, true)}
+            />
+          )}
+
           {/* Queue Entries List */}
           <div className={`${cardClass} p-0 overflow-hidden`}>
             <div className="px-6 py-4 border-b border-[#DFEAF0] flex items-center justify-between bg-[#F5FAFC]">
@@ -1123,14 +1355,45 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                               </span>
                             )}
                             {entry.isCalled && (
-                              <span className="px-2.5 py-0.5 rounded-full bg-indigo-600 text-white text-[11px] font-black">
-                                تمت المناداة
+                              <span className="px-2.5 py-0.5 rounded-full bg-indigo-600 text-white text-[11px] font-black fv-num">
+                                تمت المناداة{(entry.callCount ?? 0) > 1 ? ` (${entry.callCount})` : ''}
                               </span>
                             )}
-                            {delayed && (
+                            {entry.roomLabel && (
+                              <span className="px-2 py-0.5 rounded-lg bg-teal-50 border border-teal-200 text-teal-800 text-[11px] font-bold">
+                                {entry.roomLabel}
+                              </span>
+                            )}
+                            {entry.primaryStatus === 'وصل المريض' && entry.stageStatus && entry.stageStatus !== 'in_progress' && (
+                              <span
+                                className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                  QUEUE_STAGE_STATUS_BADGES[entry.stageStatus]
+                                }`}
+                              >
+                                حالة المرحلة: {QUEUE_STAGE_STATUS_LABELS[entry.stageStatus]}
+                              </span>
+                            )}
+                            {(entry.skipCount ?? 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-orange-50 text-orange-800 border border-orange-200 text-[10px] font-bold fv-num">
+                                تخطي ×{entry.skipCount}
+                              </span>
+                            )}
+                            {delayed ? (
                               <span className="px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-black">
                                 متأخر عن الموعد/الانتظار
                               </span>
+                            ) : (
+                              settings.delayWarningMinutes &&
+                              isQueueEntryDelayed(
+                                entry,
+                                settings.delayWarningMinutes,
+                                todayStr,
+                                nowDateObj,
+                              ) && (
+                                <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold">
+                                  قارب حد التأخير
+                                </span>
+                              )
                             )}
                           </div>
 
@@ -1201,6 +1464,16 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                                   سبب الإلغاء: {entry.cancellationReason}
                                 </span>
                               )}
+                              {entry.skipReason && (
+                                <span className="text-orange-700 font-semibold">
+                                  سبب التخطي: {entry.skipReason}
+                                </span>
+                              )}
+                              {entry.priorityReason && entry.priorityLevel !== 'normal' && (
+                                <span className="text-rose-700 font-semibold">
+                                  سبب الأولوية: {entry.priorityReason}
+                                </span>
+                              )}
                               {entry.lastUpdatedByName && (
                                 <span>
                                   آخر تحديث: <strong>{entry.lastUpdatedByName}</strong>
@@ -1265,6 +1538,55 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                                 ))}
                               </select>
                             )}
+
+                          {/* Stage Status Selector while Arrived */}
+                          {settings.enableOperationalStages &&
+                            entry.primaryStatus === 'وصل المريض' &&
+                            (canManageOrdering || canMarkArrived || canCorrectStatus) && (
+                              <select
+                                value={entry.stageStatus || 'in_progress'}
+                                disabled={isBusy}
+                                onChange={(e) =>
+                                  void handleStageStatusChange(entry, e.target.value as QueueStageStatus)
+                                }
+                                className="bg-white border border-[#DFEAF0] rounded-xl px-2.5 py-2 text-xs font-bold text-[#172B3A]"
+                                title="حالة المرحلة الحالية"
+                                aria-label={`حالة المرحلة للمريض ${entry.patientName}`}
+                              >
+                                {QUEUE_STAGE_STATUSES.map((st) => (
+                                  <option key={st} value={st}>
+                                    حالة المرحلة: {QUEUE_STAGE_STATUS_LABELS[st]}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                          {/* Recall & Skip Turn */}
+                          {canManageOrdering && entry.primaryStatus === 'وصل المريض' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleRecall(entry)}
+                                className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-xl text-xs font-black flex items-center gap-1.5 disabled:opacity-50"
+                                title="إعادة مناداة الدور"
+                              >
+                                <BellRing size={14} /> إعادة نداء
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setSkipReason('');
+                                  setSkipModalEntry(entry);
+                                }}
+                                className="px-3 py-2 bg-orange-50 hover:bg-orange-100 text-orange-800 border border-orange-200 rounded-xl text-xs font-black flex items-center gap-1.5 disabled:opacity-50"
+                                title="تخطي الدور مع تسجيل السبب"
+                              >
+                                <SkipForward size={14} /> تخطي الدور
+                              </button>
+                            </>
+                          )}
 
                           {/* Reorder Waiting Queue */}
                           {canManageOrdering && waitIdx >= 0 && (
@@ -1422,6 +1744,15 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                   >
                     عرض
                   </button>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2.5 bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl text-[11px] font-bold text-[#172B3A] cursor-pointer whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={comparePreviousPeriod}
+                      onChange={(e) => setComparePreviousPeriod(e.target.checked)}
+                      className="w-3.5 h-3.5 text-[#087F8C] rounded-sm"
+                    />
+                    مقارنة بالفترة السابقة
+                  </label>
                 </div>
               </div>
 
@@ -1509,6 +1840,129 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                     </div>
                     <div className="text-[10px] text-[#718394] mt-0.5 fv-num">
                       بناءً على {reportSummary.visitDurationSampleCount} زيارة مكتملة موثقة
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200">
+                    <div className="text-xs font-bold text-rose-800">المتأخرون عن الحد</div>
+                    <div className="text-2xl font-black text-rose-900 mt-1 fv-num">
+                      {reportSummary.delayedCount}
+                    </div>
+                    <div className="text-[10px] text-rose-700 mt-0.5 fv-num">
+                      الحد المعتمد: {settings.delayThresholdMinutes} دقيقة
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-teal-50 border border-teal-200">
+                    <div className="text-xs font-bold text-teal-800">متوسط وقت الكشف</div>
+                    <div className="text-xl font-black text-teal-900 mt-1 fv-num">
+                      {formatMinutesArabic(reportSummary.averageExamDurationMinutes)}
+                    </div>
+                    <div className="text-[10px] text-teal-700 mt-0.5 fv-num">
+                      بناءً على {reportSummary.examDurationSampleCount ?? 0} كشف موثق
+                    </div>
+                  </div>
+                </div>
+
+                {/* Period Comparison */}
+                {periodComparison && (
+                  <div className="mt-6 p-4 rounded-2xl bg-[#F5FAFC] border border-[#DFEAF0]">
+                    <h4 className="text-sm font-black text-[#172B3A] mb-3 fv-num">
+                      مقارنة الفترة ({periodComparison.currentLabel}) بالفترة السابقة ({periodComparison.previousLabel})
+                    </h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {periodComparison.metrics.map((m) => (
+                        <div key={m.label} className="p-3 bg-white rounded-xl border border-[#DFEAF0] text-xs">
+                          <div className="font-bold text-[#718394]">{m.label}</div>
+                          <div className="flex items-center justify-between mt-1 fv-num">
+                            <span className="font-black text-[#172B3A]">
+                              {m.current !== null ? `${m.current}${m.unit ? ` ${m.unit}` : ''}` : '—'}
+                            </span>
+                            <span className="text-[11px] text-[#718394]">
+                              سابقاً: {m.previous !== null ? `${m.previous}${m.unit ? ` ${m.unit}` : ''}` : '—'}
+                            </span>
+                          </div>
+                          {m.delta !== null && (
+                            <div
+                              className={`text-[10px] font-bold mt-1 fv-num ${
+                                m.delta > 0 ? 'text-sky-700' : m.delta < 0 ? 'text-emerald-700' : 'text-slate-500'
+                              }`}
+                            >
+                              الفرق: {m.delta > 0 ? `+${m.delta}` : m.delta}
+                              {m.unit ? ` ${m.unit}` : ''}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Stage Breakdown & Peak Hours */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 mt-6">
+                  <div className="border border-[#DFEAF0] rounded-2xl overflow-hidden">
+                    <div className="px-4 py-3 bg-[#F5FAFC] border-b border-[#DFEAF0] text-xs font-black text-[#172B3A]">
+                      توزيع المراحل ومتوسط مدة كل مرحلة
+                    </div>
+                    <table className="w-full text-right text-xs border-collapse">
+                      <thead className="bg-[#F5FAFC]/60 text-[#718394] border-b border-[#DFEAF0]">
+                        <tr>
+                          <th className="p-2.5 font-bold">المرحلة</th>
+                          <th className="p-2.5 font-bold">الحالي</th>
+                          <th className="p-2.5 font-bold">الانتقالات</th>
+                          <th className="p-2.5 font-bold">متوسط المدة</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#DFEAF0]">
+                        {(reportSummary.byStage || []).length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="p-4 text-center text-[#718394]">
+                              لا توجد بيانات مراحل في هذه الفترة
+                            </td>
+                          </tr>
+                        ) : (
+                          (reportSummary.byStage || []).map((st) => (
+                            <tr key={st.stage} className="hover:bg-[#F5FAFC]">
+                              <td className="p-2.5 font-bold text-[#172B3A]">{st.stage}</td>
+                              <td className="p-2.5 fv-num">{st.currentCount}</td>
+                              <td className="p-2.5 fv-num">{st.transitionCount}</td>
+                              <td className="p-2.5 fv-num font-bold text-[#087F8C]">
+                                {formatMinutesArabic(st.averageDurationMinutes)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="border border-[#DFEAF0] rounded-2xl overflow-hidden">
+                    <div className="px-4 py-3 bg-[#F5FAFC] border-b border-[#DFEAF0] text-xs font-black text-[#172B3A]">
+                      ساعات الذروة (توزيع المرضى حسب الساعة)
+                    </div>
+                    <div className="p-4 space-y-2.5">
+                      {(reportSummary.peakHours || []).length === 0 ? (
+                        <div className="text-center text-xs text-[#718394] py-4">
+                          لا توجد بيانات ساعات ذروة في هذه الفترة
+                        </div>
+                      ) : (
+                        (() => {
+                          const hours = reportSummary.peakHours || [];
+                          const maxCount = Math.max(1, ...hours.map((h) => h.count));
+                          return hours.map((h) => (
+                            <div key={h.hour} className="flex items-center gap-3 text-xs">
+                              <span className="w-12 font-bold text-[#172B3A] fv-num">{h.label}</span>
+                              <div className="flex-1 h-3 rounded-full bg-[#F5FAFC] overflow-hidden border border-[#DFEAF0]">
+                                <div
+                                  className="h-full bg-[#087F8C] rounded-full"
+                                  style={{ width: `${Math.round((h.count / maxCount) * 100)}%` }}
+                                />
+                              </div>
+                              <span className="w-10 text-left font-black text-[#087F8C] fv-num">
+                                {h.count}
+                              </span>
+                            </div>
+                          ));
+                        })()
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1709,6 +2163,12 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
               </span>
             </label>
           </div>
+          <QueueDisplaySettingsCard
+            draft={settingsDraft}
+            onChange={setSettingsDraft}
+            doctors={doctors}
+            inputClass={inputClass}
+          />
           <div className="mt-5 flex justify-end">
             <button
               type="button"
@@ -1857,6 +2317,62 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
               </div>
             )}
 
+            {!selectedBookingDbId && !lookupResult && (
+              <div className="p-4 bg-[#F5FAFC] rounded-2xl border border-[#DFEAF0] space-y-3">
+                <div className="text-xs font-black text-[#172B3A]">
+                  أو تسجيل مريض حاضر بدون حجز مسبق (Walk-in)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[11px] font-bold text-[#718394] mb-1 block">اسم المريض</label>
+                    <input
+                      type="text"
+                      value={walkInName}
+                      onChange={(e) => setWalkInName(e.target.value)}
+                      placeholder="الاسم الكامل..."
+                      className={inputClass}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-bold text-[#718394] mb-1 block">رقم الهاتف</label>
+                    <input
+                      type="text"
+                      value={walkInPhone}
+                      onChange={(e) => setWalkInPhone(e.target.value)}
+                      placeholder="01xxxxxxxxx"
+                      className={`${inputClass} fv-num`}
+                      dir="ltr"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-bold text-[#718394] mb-1 block">الطبيب</label>
+                    <select
+                      value={manualDoctorName}
+                      onChange={(e) => setManualDoctorName(e.target.value)}
+                      className={inputClass}
+                    >
+                      <option value="">اختر الطبيب</option>
+                      {doctors.map((d) => (
+                        <option key={d.id} value={d.name}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-bold text-[#718394] mb-1 block">الغرفة (اختياري)</label>
+                    <input
+                      type="text"
+                      value={manualRoomLabel}
+                      onChange={(e) => setManualRoomLabel(e.target.value)}
+                      placeholder="مثال: عيادة 1"
+                      className={inputClass}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="text-xs font-bold text-[#718394] mb-1.5 block">أولوية الدور</label>
@@ -1894,7 +2410,12 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
               </button>
               <button
                 type="button"
-                disabled={submittingLookup || (!lookupResult && !selectedBookingDbId)}
+                disabled={
+                  submittingLookup ||
+                  (!lookupResult &&
+                    !selectedBookingDbId &&
+                    !(walkInName.trim().length > 0 && walkInPhone.trim().length > 0))
+                }
                 onClick={() => void handleSubmitLookupArrival()}
                 className="px-5 py-2.5 bg-[#087F8C] text-white rounded-xl text-xs font-black disabled:opacity-50"
               >
@@ -2106,14 +2627,25 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                         {ev.fromStage && ev.fromStage !== ev.toStage && (
                           <span className="text-[11px] text-[#718394]">(من: {ev.fromStage})</span>
                         )}
-                        {ev.isCorrection && (
-                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
-                            تصحيح موثق
+                        {ev.stageStatus && (
+                          <span
+                            className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                              QUEUE_STAGE_STATUS_BADGES[ev.stageStatus]
+                            }`}
+                          >
+                            {QUEUE_STAGE_STATUS_LABELS[ev.stageStatus]}
                           </span>
                         )}
-                        {ev.eventType === 'called_next' && (
-                          <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
-                            مناداة
+                        {EVENT_TYPE_BADGES[ev.eventType] && (
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${EVENT_TYPE_BADGES[ev.eventType]!.cls}`}
+                          >
+                            {EVENT_TYPE_BADGES[ev.eventType]!.label}
+                          </span>
+                        )}
+                        {ev.oldValue && ev.newValue && (
+                          <span className="text-[10px] text-[#172B3A] bg-white border border-[#DFEAF0] px-2 py-0.5 rounded font-bold">
+                            {ev.oldValue} ← {ev.newValue}
                           </span>
                         )}
                       </div>
@@ -2138,6 +2670,169 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Skip Turn with Mandatory Reason */}
+      {skipModalEntry && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl border border-[#DFEAF0] shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#DFEAF0]">
+              <h3 className="text-base font-black text-[#172B3A]">
+                تخطي الدور #{skipModalEntry.queueNumber}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSkipModalEntry(null)}
+                className="text-[#718394]"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-xs text-[#718394]">
+              سيتم نقل <strong>{skipModalEntry.patientName}</strong> إلى نهاية قائمة الانتظار وتوثيق سبب التخطي في سجل العمليات.
+            </p>
+            <div>
+              <label className="text-xs font-black text-orange-800 mb-1 block">
+                سبب التخطي (إلزامي) *
+              </label>
+              <input
+                type="text"
+                value={skipReason}
+                onChange={(e) => setSkipReason(e.target.value)}
+                placeholder="مثال: لم يستجب للنداء / خرج لإجراء فحص..."
+                className={inputClass}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setSkipModalEntry(null)}
+                className="px-4 py-2.5 bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl text-xs font-bold text-[#718394]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={busyId === skipModalEntry.id}
+                onClick={() => void handleConfirmSkip()}
+                className="px-5 py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black"
+              >
+                تأكيد تخطي الدور
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Priority Change with Reason */}
+      {priorityModal && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl border border-[#DFEAF0] shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#DFEAF0]">
+              <h3 className="text-base font-black text-[#172B3A]">
+                تعديل أولوية الدور #{priorityModal.entry.queueNumber}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPriorityModal(null)}
+                className="text-[#718394]"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-3 bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl text-xs space-y-1">
+              <div className="font-black text-[#172B3A]">{priorityModal.entry.patientName}</div>
+              <div>
+                من:{' '}
+                <strong>
+                  {QUEUE_PRIORITY_LABELS[priorityModal.entry.priorityLevel || 'normal']}
+                </strong>{' '}
+                ← إلى: <strong className="text-[#087F8C]">{QUEUE_PRIORITY_LABELS[priorityModal.nextPriority]}</strong>
+              </div>
+            </div>
+            <div>
+              <label className="text-xs font-bold text-[#718394] mb-1 block">
+                سبب تغيير الأولوية (يُسجّل باسمك في سجل العمليات)
+              </label>
+              <input
+                type="text"
+                value={priorityReason}
+                onChange={(e) => setPriorityReason(e.target.value)}
+                placeholder="مثال: حالة طارئة / كبار سن..."
+                className={inputClass}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPriorityModal(null)}
+                className="px-4 py-2.5 bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl text-xs font-bold text-[#718394]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={busyId === priorityModal.entry.id}
+                onClick={() => void handleConfirmPriorityChange()}
+                className="px-5 py-2.5 bg-[#087F8C] hover:bg-[#066974] text-white rounded-xl text-xs font-black"
+              >
+                حفظ الأولوية
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Stage Status Pause/Skip Reason */}
+      {stageStatusModal && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl border border-[#DFEAF0] shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#DFEAF0]">
+              <h3 className="text-base font-black text-[#172B3A]">
+                تحديث حالة المرحلة: {QUEUE_STAGE_STATUS_LABELS[stageStatusModal.nextStageStatus]}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setStageStatusModal(null)}
+                className="text-[#718394]"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="text-xs text-[#718394]">
+              المرحلة الحالية: <strong className="text-[#172B3A]">{stageStatusModal.entry.currentStage}</strong>
+            </div>
+            <div>
+              <label className="text-xs font-black text-rose-700 mb-1 block">
+                سبب {stageStatusModal.nextStageStatus === 'skipped' ? 'التخطي' : 'الإيقاف'} (إلزامي) *
+              </label>
+              <input
+                type="text"
+                value={stageStatusReason}
+                onChange={(e) => setStageStatusReason(e.target.value)}
+                placeholder="أدخل السبب بوضوح..."
+                className={inputClass}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setStageStatusModal(null)}
+                className="px-4 py-2.5 bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl text-xs font-bold text-[#718394]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={busyId === stageStatusModal.entry.id}
+                onClick={() => void handleConfirmStageStatus()}
+                className="px-5 py-2.5 bg-[#087F8C] text-white rounded-xl text-xs font-black"
+              >
+                حفظ الحالة
+              </button>
+            </div>
           </div>
         </div>
       )}

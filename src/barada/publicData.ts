@@ -37,6 +37,14 @@ export const mapServiceRow = (s: any) => ({
   color: s.color || 'text-blue-600',
   price: Number(s.price),
   dbId: s.id as string,
+  isActive: s.is_active !== false,
+  isPubliclyBookable: s.is_publicly_bookable !== false,
+  isStaffBookable: s.is_staff_bookable !== false,
+  availableFrom: s.available_from ? String(s.available_from) : null,
+  availableUntil: s.available_until ? String(s.available_until) : null,
+  useCustomSchedule: s.use_custom_schedule === true,
+  weeklySchedule: s.weekly_schedule && typeof s.weekly_schedule === 'object' ? s.weekly_schedule : null,
+  unavailableMessage: s.unavailable_message ? String(s.unavailable_message) : '',
 });
 
 export const mapHeroRow = (h: any) => ({ id: localIdFromUuid(h.id), url: h.url, dbId: h.id as string });

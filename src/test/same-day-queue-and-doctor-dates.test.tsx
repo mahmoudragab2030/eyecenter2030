@@ -522,4 +522,70 @@ describe('Same-day queue sync on updates & immediate doctor working-days sync', 
     const dateOption = screen.getByRole('option', { name: new RegExp(dayTwo) });
     expect(dateOption).toBeTruthy();
   });
+
+  it('calls onOpenPatientEmr automatically when staff confirms patient arrival in PatientQueueHub', async () => {
+    const today = cairoTodayStr();
+    const bookingId = crypto.randomUUID();
+    const onOpenPatientEmr = vi.fn();
+
+    await supabase.from('bookings').insert({
+      id: bookingId,
+      patient_name: 'حسين فتحي علي',
+      phone: '01022334455',
+      doctor_name: 'د. أحمد برادة',
+      service: 'كشف عيون',
+      date: today,
+      time: '04:00 م',
+      status: 'confirmed',
+    } as any);
+
+    render(
+      <PatientQueueHub
+        currentUser={ADMIN_USER}
+        currentUserUuid={ADMIN_ACTOR.userId}
+        currentUserName={ADMIN_ACTOR.name}
+        doctors={[{ id: 1, name: 'د. أحمد برادة' }]}
+        allBookings={[
+          {
+            id: 777,
+            databaseId: bookingId,
+            patientName: 'حسين فتحي علي',
+            phone: '01022334455',
+            doctorName: 'د. أحمد برادة',
+            service: 'كشف عيون',
+            date: today,
+            time: '04:00 م',
+            status: 'confirmed',
+          },
+        ]}
+        cardClass="card"
+        inputClass="input"
+        onPrintReport={vi.fn()}
+        onOpenPatientEmr={onOpenPatientEmr}
+      />,
+    );
+
+    const patientEl = await screen.findByText('حسين فتحي علي');
+    let rowEl: HTMLElement | null = patientEl.parentElement;
+    while (rowEl && !rowEl.querySelector('button.bg-sky-600')) {
+      rowEl = rowEl.parentElement;
+    }
+    expect(rowEl).toBeTruthy();
+    const arriveBtn = rowEl!.querySelector('button.bg-sky-600') as HTMLButtonElement;
+    expect(arriveBtn).toBeTruthy();
+    fireEvent.click(arriveBtn);
+
+    await waitFor(() => {
+      expect(onOpenPatientEmr).toHaveBeenCalledTimes(1);
+    });
+    expect(onOpenPatientEmr).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bookingId,
+        patientName: 'حسين فتحي علي',
+        patientPhone: '01022334455',
+        doctorName: 'د. أحمد برادة',
+        primaryStatus: 'وصل المريض',
+      }),
+    );
+  });
 });

@@ -323,8 +323,7 @@ describe("Dynamic Appointment Locations & Working Hours", () => {
     };
 
     const missingLoc = validateBookingRules({ ...baseValidation, location: null });
-    expect(missingLoc.ok).toBe(false);
-    expect(missingLoc.code).toBe("LOCATION_REQUIRED");
+    expect(missingLoc.ok).toBe(true);
 
     expect(
       validateBookingRules({
@@ -383,8 +382,8 @@ describe("Dynamic Appointment Locations & Working Hours", () => {
       .limit(1);
     const realDoctorId = (docRows as Record<string, unknown>[] | null)?.[0]?.id;
 
-    // 1. DB rejects missing location_id when active locations exist
-    const noLocInsert = await untypedDb.from("bookings").insert([
+    // 1. In single-branch mode, missing location_id auto-binds to the single active clinic location
+    const { data: noLocRow, error: noLocErr } = await untypedDb.from("bookings").insert([
       {
         patient_name: "حسين علي محمد إبراهيم",
         phone: "01022223333",
@@ -395,14 +394,14 @@ describe("Dynamic Appointment Locations & Working Hours", () => {
         doctor_name: sampleDoctor.name,
         service: "كشف عيون شامل",
         date: "2030-05-05",
-        time: "10:00 ص",
+        time: "10:30 ص",
         status: "confirmed",
         booking_type: "cash",
         booking_source: "website",
       },
-    ]);
-    expect(noLocInsert.error).not.toBeNull();
-    expect(noLocInsert.error?.message).toContain("LOCATION_REQUIRED");
+    ]).select("*").single();
+    expect(noLocErr).toBeNull();
+    expect((noLocRow as Record<string, unknown>).location_id).toBe(branchA.id);
 
     // 2. DB rejects booking outside working hours
     const outsideInsert = await untypedDb.from("bookings").insert([
