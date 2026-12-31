@@ -13,10 +13,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
-import { cairoTodayStr, arabicWeekday, resolveBookingDate } from './dateUtils';
+import { cairoTodayStr, cairoCurrentHourStartMinutes, arabicWeekday, resolveBookingDate } from './dateUtils';
 import { EGYPT_CENTERS } from './egyptData';
 import {
   filterSameDaySlotsFromCurrentHour,
+  parseFlexibleTimeToMinutes,
   formatFooterLocationSchedule,
   formatLocationFullAddress,
   type ClinicLocation,
@@ -138,7 +139,16 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
   inputClass,
   onSubmitBooking,
 }) => {
-  const todayStr = cairoTodayStr();
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!isOpen) return;
+    setNowTick(Date.now());
+    const interval = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => window.clearInterval(interval);
+  }, [isOpen]);
+  const nowDate = useMemo(() => new Date(nowTick), [nowTick]);
+  const todayStr = cairoTodayStr(nowDate);
+  const currentCairoHourStart = cairoCurrentHourStartMinutes(nowDate);
 
   const canCreate = hasStaffBookingPermission(currentUser, 'staff_bookings_create');
   const canCreatePatient = hasPatientPermission(currentUser, 'patients_create');
@@ -236,14 +246,31 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
     const matchedSvc = prefilledLead?.interestedService
       ? services.find((s) => s.title === prefilledLead.interestedService)
       : undefined;
-    setService(matchedSvc?.title || services[0]?.title || '');
+    const initialService = matchedSvc || services[0] || null;
+    setService(initialService?.title || '');
     const firstDates = initialDoc
       ? (initialDoc.availableDates || [])
-          .filter(
-            (d) =>
-              d >= todayStr &&
-              !resolveClinicShiftsForDate(initialLoc, workingHours, scheduleExceptions, d).isClosed,
-          )
+          .filter((d) => {
+            if (!d || d < todayStr) return false;
+            if (d === todayStr) {
+              const todayDay = resolveEffectiveShifts({
+                location: initialLoc,
+                workingHours,
+                exceptions: scheduleExceptions,
+                service: initialService,
+                date: d,
+                channel: 'staff',
+              });
+              if (todayDay.isClosed || todayDay.slots.length === 0) return false;
+              return (
+                filterSameDaySlotsFromCurrentHour(todayDay.slots, d, {
+                  todayStr,
+                  currentHourStartMinutes: currentCairoHourStart,
+                }).length > 0
+              );
+            }
+            return !resolveClinicShiftsForDate(initialLoc, workingHours, scheduleExceptions, d).isClosed;
+          })
           .sort()
       : [];
     setDate(firstDates[0] || '');
@@ -266,7 +293,38 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
 
   const selectedDoctorForFee = selectedDoctor;
 
-  // Staff can book same-day appointments; strictly limited to open days of the selected workplace unless overriding.
+  const selectedServiceConfig = useMemo(
+    () => services.find((s) => s.title === service) || null,
+    [services, service],
+  );
+
+  const isDateBookableForCurrentTime = (
+    d: string,
+    loc: ClinicLocation | null,
+    svc: ValidationService | null = selectedServiceConfig,
+  ): boolean => {
+    if (!d || d < todayStr) return false;
+    if (d === todayStr) {
+      const todayDay = resolveEffectiveShifts({
+        location: loc,
+        workingHours,
+        exceptions: scheduleExceptions,
+        service: svc,
+        date: d,
+        channel: 'staff',
+      });
+      if (todayDay.isClosed || todayDay.slots.length === 0) return false;
+      return (
+        filterSameDaySlotsFromCurrentHour(todayDay.slots, d, {
+          todayStr,
+          currentHourStartMinutes: currentCairoHourStart,
+        }).length > 0
+      );
+    }
+    return !resolveClinicShiftsForDate(loc, workingHours, scheduleExceptions, d).isClosed;
+  };
+
+  // Staff can book same-day appointments; strictly hide expired days (including today after shifts end) and closed workplace days unless overriding.
   const doctorDates = useMemo(
     () =>
       selectedDoctor
@@ -275,16 +333,21 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
               (d) =>
                 d >= todayStr &&
                 (allowOverride ||
-                  !resolveClinicShiftsForDate(
-                    selectedLocation,
-                    workingHours,
-                    scheduleExceptions,
-                    d,
-                  ).isClosed),
+                  isDateBookableForCurrentTime(d, selectedLocation, selectedServiceConfig)),
             )
             .sort()
         : [],
-    [selectedDoctor, todayStr, allowOverride, selectedLocation, workingHours, scheduleExceptions],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      selectedDoctor,
+      todayStr,
+      currentCairoHourStart,
+      allowOverride,
+      selectedLocation,
+      selectedServiceConfig,
+      workingHours,
+      scheduleExceptions,
+    ],
   );
 
   useEffect(() => {
@@ -324,11 +387,6 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
     };
   }, [isOpen, selectedDoctor?.name, date, selectedLocation?.id]);
 
-  const selectedServiceConfig = useMemo(
-    () => services.find((s) => s.title === service) || null,
-    [services, service],
-  );
-
   const staffAvailableServices = useMemo(() => {
     const filtered = services.filter((s) => {
       if (allowOverride) return true;
@@ -356,8 +414,19 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
   const locationTimeSlots = useMemo(() => {
     if (allowOverride) return TIME_SLOTS;
     if (!date || !effectiveDayInfo || effectiveDayInfo.isClosed) return [];
-    return filterSameDaySlotsFromCurrentHour(effectiveDayInfo.slots, date, { todayStr });
-  }, [allowOverride, date, effectiveDayInfo, todayStr]);
+    return filterSameDaySlotsFromCurrentHour(effectiveDayInfo.slots, date, {
+      todayStr,
+      currentHourStartMinutes: currentCairoHourStart,
+    });
+  }, [allowOverride, date, effectiveDayInfo, todayStr, currentCairoHourStart]);
+
+  useEffect(() => {
+    if (!isOpen || allowOverride || date !== todayStr || !time) return;
+    const slotMin = parseFlexibleTimeToMinutes(time);
+    if (slotMin >= 0 && slotMin < currentCairoHourStart) {
+      setTime('');
+    }
+  }, [isOpen, allowOverride, date, todayStr, time, currentCairoHourStart]);
 
   const availableTimeSlots = useMemo(() => {
     if (allowOverride) return locationTimeSlots;
@@ -460,12 +529,7 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
             (d) =>
               d >= todayStr &&
               (allowOverride ||
-                !resolveClinicShiftsForDate(
-                  selectedLocation,
-                  workingHours,
-                  scheduleExceptions,
-                  d,
-                ).isClosed),
+                isDateBookableForCurrentTime(d, selectedLocation, selectedServiceConfig)),
           )
           .sort()
       : [];
@@ -754,15 +818,8 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
                         if (!allowOverride && selectedDoctor) {
                           const nextLoc = activeLocations.find((l) => l.id === nextLocId) || null;
                           const nextValidDates = (selectedDoctor.availableDates || [])
-                            .filter(
-                              (d) =>
-                                d >= todayStr &&
-                                !resolveClinicShiftsForDate(
-                                  nextLoc,
-                                  workingHours,
-                                  scheduleExceptions,
-                                  d,
-                                ).isClosed,
+                            .filter((d) =>
+                              isDateBookableForCurrentTime(d, nextLoc, selectedServiceConfig),
                             )
                             .sort();
                           setDate(resolveBookingDate(date, nextValidDates));

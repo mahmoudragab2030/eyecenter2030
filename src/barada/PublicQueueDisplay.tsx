@@ -14,6 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import { supabase } from '@/integrations/supabase/client';
 import {
   DEFAULT_DISPLAY_WELCOME_MESSAGE,
   buildArabicTurnAnnouncementText,
@@ -207,7 +208,7 @@ export const PublicQueueDisplay: React.FC = () => {
     return () => window.clearInterval(id);
   }, []);
 
-  // Browser online/offline & fullscreen listeners
+  // Browser online/offline, realtime channel, BroadcastChannel & fullscreen listeners
   useEffect(() => {
     const handleOnline = () => {
       setConnectionState('reconnecting');
@@ -230,6 +231,28 @@ export const PublicQueueDisplay: React.FC = () => {
       void loadSnapshot(offset, pageSize);
     };
 
+    const channel = supabase
+      .channel(`public-queue-display-${Math.random().toString(36).slice(2)}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'patient_queue_entries' }, () => {
+        void loadSnapshot(offset, pageSize);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'patient_queue_settings' }, () => {
+        void loadSnapshot(offset, pageSize);
+      })
+      .subscribe();
+
+    let broadcastChannel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        broadcastChannel = new BroadcastChannel('barada-queue-display');
+        broadcastChannel.onmessage = () => {
+          void loadSnapshot(offset, pageSize);
+        };
+      } catch {
+        broadcastChannel = null;
+      }
+    }
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('storage', handleStorage);
@@ -241,6 +264,14 @@ export const PublicQueueDisplay: React.FC = () => {
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('barada-realtime-refresh', handleRealtimeRefresh);
       document.removeEventListener('fullscreenchange', handleFsChange);
+      if (broadcastChannel) {
+        try {
+          broadcastChannel.close();
+        } catch {
+          // ignore
+        }
+      }
+      void supabase.removeChannel(channel);
     };
   }, [loadSnapshot, offset, pageSize]);
 
@@ -464,6 +495,14 @@ export const PublicQueueDisplay: React.FC = () => {
                     >
                       #{primaryCalled.queueNumber}
                     </div>
+                    {primaryCalled.patientName && (
+                      <div
+                        data-testid="current-called-name"
+                        className="text-2xl sm:text-3xl font-black text-white tracking-tight truncate px-2"
+                      >
+                        {primaryCalled.patientName}
+                      </div>
+                    )}
                     <div className="space-y-2">
                       {showRoom && primaryCalled.roomLabel && (
                         <div className="inline-block px-5 py-2 rounded-2xl bg-white text-[#0B1F35] text-xl sm:text-2xl font-black shadow-md">
@@ -501,6 +540,11 @@ export const PublicQueueDisplay: React.FC = () => {
                           className="px-3.5 py-2 rounded-xl bg-white/15 border border-white/20 flex items-center gap-2 text-sm font-black"
                         >
                           <span className="fv-num">#{item.queueNumber}</span>
+                          {item.patientName && (
+                            <span className="text-xs sm:text-sm font-bold text-white truncate max-w-[160px]">
+                              {item.patientName}
+                            </span>
+                          )}
                           {showRoom && item.roomLabel && (
                             <span className="text-xs font-bold text-cyan-100">
                               ({item.roomLabel})
@@ -574,8 +618,19 @@ export const PublicQueueDisplay: React.FC = () => {
                               #{item.queueNumber}
                             </div>
                             <div className="min-w-0 space-y-0.5">
+                              {item.patientName && (
+                                <div className="text-sm sm:text-base font-black text-white truncate">
+                                  {item.patientName}
+                                </div>
+                              )}
                               {showDoctor && item.doctorName && (
-                                <div className="text-sm sm:text-base font-bold text-white truncate">
+                                <div
+                                  className={`truncate ${
+                                    item.patientName
+                                      ? 'text-xs font-bold text-white/85'
+                                      : 'text-sm sm:text-base font-bold text-white'
+                                  }`}
+                                >
                                   {item.doctorName}
                                 </div>
                               )}

@@ -134,13 +134,73 @@ function patientHeaderBlock(patient: PatientRecord, mrn: string, extraMeta?: Arr
   `;
 }
 
-function allergiesSummaryHtml(bundle: EmrPatientBundle): string {
+function allergiesSummaryHtml(bundle: EmrPatientBundle, showWhenEmpty = false): string {
   const h = bundle.history;
-  if (!h) return '';
-  const items = (h.drugAllergies || []).map((a) => `${a.allergen}${a.reaction ? ` (${a.reaction})` : ''}`);
-  if (h.otherAllergies) items.push(h.otherAllergies);
-  if (items.length === 0) return '';
+  const items = h
+    ? (h.drugAllergies || []).map((a) => `${a.allergen}${a.reaction ? ` (${a.reaction})` : ''}`)
+    : [];
+  if (h?.otherAllergies) items.push(h.otherAllergies);
+  if (items.length === 0) {
+    if (!showWhenEmpty) return '';
+    return `<div style="border:1px solid #cbd5e1;background:#f8fafc;color:#334155;padding:8px;border-radius:6px;margin-bottom:10px;"><strong>الحساسية:</strong> لا توجد حساسية مسجلة</div>`;
+  }
   return `<div style="border:1px solid #fecaca;background:#fef2f2;color:#991b1b;padding:8px;border-radius:6px;margin-bottom:10px;"><strong>تنبيه الحساسية:</strong> ${esc(items.join(' • '))}</div>`;
+}
+
+function medicalHistorySummaryHtml(bundle: EmrPatientBundle, showWhenEmpty = false): string {
+  const h = bundle.history;
+  if (!h) {
+    if (!showWhenEmpty) return '';
+    return `<div style="margin-bottom:12px;">
+        <h3>التاريخ المرضي العام والعيني</h3>
+        <p>لا يوجد تاريخ مرضي مسجل</p>
+      </div>`;
+  }
+
+  const conditionsList: string[] = [];
+  if (h.conditions?.diabetes) {
+    conditionsList.push(
+      h.conditions.diabetesNotes ? `السكري (${h.conditions.diabetesNotes})` : 'السكري',
+    );
+  }
+  if (h.conditions?.hypertension) conditionsList.push('ارتفاع ضغط الدم');
+  if (h.conditions?.cardiovascular) conditionsList.push('أمراض القلب');
+  if (h.conditions?.autoimmune) conditionsList.push('أمراض مناعية');
+  if (h.conditions?.neurological) conditionsList.push('أمراض عصبية');
+  if (h.conditions?.thyroid) conditionsList.push('الغدة الدرقية');
+  if (h.conditions?.renal) conditionsList.push('أمراض الكلى');
+  if (h.conditions?.otherChronic) conditionsList.push(h.conditions.otherChronic);
+
+  const familyList: string[] = [];
+  if (h.familyOcularHistory?.glaucoma) familyList.push('المياه الزرقاء (الجلوكوما)');
+  if (h.familyOcularHistory?.retinalDisease) familyList.push('أمراض الشبكية');
+  if (h.familyOcularHistory?.keratoconus) familyList.push('القرنية المخروطية');
+  if (h.familyOcularHistory?.highMyopia) familyList.push('قصر النظر الشديد');
+  if (h.familyOcularHistory?.cataractEarly) familyList.push('المياه البيضاء المبكرة');
+  if (h.familyOcularHistory?.notes) familyList.push(h.familyOcularHistory.notes);
+
+  const smokingLabel =
+    h.smokingStatus === 'current'
+      ? 'مدخن حالياً'
+      : h.smokingStatus === 'former'
+        ? 'مدخن سابقاً'
+        : h.smokingStatus === 'never'
+          ? 'غير مدخن'
+          : '';
+
+  return `<div style="margin-bottom:12px;">
+      <h3>التاريخ المرضي العام والعيني</h3>
+      <p><strong>الأمراض المزمنة:</strong> ${conditionsList.length ? esc(conditionsList.join(' • ')) : 'لا يوجد مسجل'}</p>
+      ${h.previousOcularSurgeries ? `<p><strong>عمليات عيون سابقة:</strong> ${esc(h.previousOcularSurgeries)}</p>` : ''}
+      ${h.previousOcularTrauma ? `<p><strong>إصابات عيون سابقة:</strong> ${esc(h.previousOcularTrauma)}</p>` : ''}
+      ${h.chronicEyeConditions ? `<p><strong>أمراض عيون مزمنة:</strong> ${esc(h.chronicEyeConditions)}</p>` : ''}
+      ${h.currentSystemicMedications ? `<p><strong>الأدوية الحالية والسابقة:</strong> ${esc(h.currentSystemicMedications)}</p>` : ''}
+      ${h.currentOcularMedications ? `<p><strong>أدوية عينية:</strong> ${esc(h.currentOcularMedications)}</p>` : ''}
+      ${h.contactLensUse ? `<p><strong>استخدام العدسات اللاصقة:</strong> ${esc(h.contactLensUse)}</p>` : ''}
+      ${smokingLabel ? `<p><strong>التدخين:</strong> ${esc(smokingLabel)}</p>` : ''}
+      ${familyList.length ? `<p><strong>التاريخ العائلي لأمراض العيون:</strong> ${esc(familyList.join(' • '))}</p>` : ''}
+      ${h.freeTextNotes ? `<p><strong>ملاحظات التاريخ المرضي:</strong> ${esc(h.freeTextNotes)}</p>` : ''}
+    </div>`;
 }
 
 function surgeryTableHtml(procs: EmrEncounterProcedure[]): string {
@@ -353,29 +413,6 @@ export function buildCompleteEmrReportHtml(
   bundle: EmrPatientBundle,
   footerNote?: string,
 ): { title: string; html: string } {
-  const h = bundle.history;
-  const conditionsList: string[] = [];
-  if (h?.conditions.diabetes) conditionsList.push('السكري');
-  if (h?.conditions.hypertension) conditionsList.push('ارتفاع ضغط الدم');
-  if (h?.conditions.cardiovascular) conditionsList.push('أمراض القلب');
-  if (h?.conditions.autoimmune) conditionsList.push('أمراض مناعية');
-  if (h?.conditions.neurological) conditionsList.push('أمراض عصبية');
-  if (h?.conditions.thyroid) conditionsList.push('الغدة الدرقية');
-  if (h?.conditions.renal) conditionsList.push('أمراض الكلى');
-  if (h?.conditions.otherChronic) conditionsList.push(h.conditions.otherChronic);
-
-  const historyHtml = h
-    ? `<div style="margin-bottom:12px;">
-        <h3>التاريخ المرضي العام والعيني</h3>
-        <p><strong>الأمراض المزمنة:</strong> ${conditionsList.length ? esc(conditionsList.join(' • ')) : 'لا يوجد مسجل'}</p>
-        ${h.previousOcularSurgeries ? `<p><strong>عمليات عيون سابقة:</strong> ${esc(h.previousOcularSurgeries)}</p>` : ''}
-        ${h.previousOcularTrauma ? `<p><strong>إصابات عيون سابقة:</strong> ${esc(h.previousOcularTrauma)}</p>` : ''}
-        ${h.chronicEyeConditions ? `<p><strong>أمراض عيون مزمنة:</strong> ${esc(h.chronicEyeConditions)}</p>` : ''}
-        ${h.currentSystemicMedications ? `<p><strong>الأدوية الحالية والسابقة:</strong> ${esc(h.currentSystemicMedications)}</p>` : ''}
-        ${h.currentOcularMedications ? `<p><strong>أدوية عينية:</strong> ${esc(h.currentOcularMedications)}</p>` : ''}
-      </div>`
-    : '';
-
   const encountersHtml = bundle.encounters.length
     ? bundle.encounters.map((enc) => encounterSectionsHtml(enc, bundle)).join('<br />')
     : '<p>لا توجد زيارات مسجلة حتى الآن.</p>';
@@ -384,8 +421,8 @@ export function buildCompleteEmrReportHtml(
     title: `الملف الطبي الشامل - ${patient.fullName}`,
     html: `
       ${patientHeaderBlock(patient, bundle.record.mrn)}
-      ${allergiesSummaryHtml(bundle)}
-      ${historyHtml}
+      ${allergiesSummaryHtml(bundle, true)}
+      ${medicalHistorySummaryHtml(bundle, true)}
       ${encountersHtml}
       ${footerNote ? `<div class="footer">${esc(footerNote)}</div>` : ''}
     `,
@@ -404,7 +441,8 @@ export function buildEncounterReportHtml(
         ['تاريخ ووقت الزيارة', `${encounter.visitDate}${encounter.visitTime ? ` ${encounter.visitTime}` : ''}`],
         ['الطبيب المعالج', encounter.doctorName || '-'],
       ])}
-      ${allergiesSummaryHtml(bundle)}
+      ${allergiesSummaryHtml(bundle, true)}
+      ${medicalHistorySummaryHtml(bundle, true)}
       ${encounterSectionsHtml(encounter, bundle)}
       <div style="margin-top:24px;text-align:left;"><strong>توقيع الطبيب:</strong> ${formatVal(encounter.doctorName)}</div>
     `,
@@ -547,7 +585,8 @@ export function buildMedicalSummaryHtml(
         ['إجمالي الزيارات', String(bundle.encounters.length)],
         ['آخر زيارة', latestEnc?.visitDate || '-'],
       ])}
-      ${allergiesSummaryHtml(bundle)}
+      ${allergiesSummaryHtml(bundle, true)}
+      ${medicalHistorySummaryHtml(bundle, true)}
       <h3>ملخص آخر المؤشرات العينية</h3>
       <table>
         <thead><tr><th>المؤشر</th><th>العين اليمنى (OD)</th><th>العين اليسرى (OS)</th></tr></thead>

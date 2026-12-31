@@ -1019,5 +1019,88 @@ describe('5. Old Glasses Refraction, Edit/Delete Measurements & One-Line Two-Eye
     expect(summaryHtml).toContain('-1.50 / -0.50 × 90°');
     expect(summaryHtml).toContain('-2.00 / -0.75 × 180°');
   });
+
+  it('always displays medical history and allergies in Case Summary and Visit Report', async () => {
+    const uniquePhone = `0106${Math.floor(1000000 + Math.random() * 8999999)}`;
+    const patient = await savePatientRecord(
+      {
+        fullName: 'مريض تاريخ وحساسية',
+        phone: uniquePhone,
+        age: 54,
+        governorate: 'الأقصر',
+        center: 'الأقصر',
+      },
+      doctorActor,
+    );
+    const record = await getOrCreateEmrRecord(patient.id, doctorActor);
+    const { encounter } = await createOrFindEncounterForContext(
+      {
+        medicalRecordId: record.id,
+        patientId: patient.id,
+        encounterType: 'consultation',
+        visitDate: '2026-12-30',
+        doctorName: 'د. أحمد برادة',
+      },
+      doctorActor,
+    );
+
+    // Empty state still explicitly renders both sections
+    const emptyBundle = await loadPatientEmrBundle(patient.id, doctorActor);
+    const emptySummary = buildMedicalSummaryHtml(patient, emptyBundle).html;
+    const emptyVisit = buildEncounterReportHtml(patient, encounter, emptyBundle).html;
+    expect(emptySummary).toContain('الحساسية:');
+    expect(emptySummary).toContain('لا توجد حساسية مسجلة');
+    expect(emptySummary).toContain('التاريخ المرضي العام والعيني');
+    expect(emptyVisit).toContain('الحساسية:');
+    expect(emptyVisit).toContain('لا توجد حساسية مسجلة');
+    expect(emptyVisit).toContain('التاريخ المرضي العام والعيني');
+
+    // Populated state renders all recorded conditions, medications, surgeries, family history & allergies
+    await saveMedicalHistory(
+      record.id,
+      patient.id,
+      {
+        conditions: {
+          diabetes: true,
+          diabetesNotes: 'النوع الثاني',
+          hypertension: true,
+          cardiovascular: false,
+          autoimmune: false,
+          neurological: false,
+          thyroid: false,
+          renal: false,
+        },
+        drugAllergies: [{ id: 'a1', allergen: 'بنسلين', reaction: 'طفح جلدي' }],
+        otherAllergies: 'حساسية من الغبار',
+        previousOcularSurgeries: 'عملية مياه بيضاء عين يمنى',
+        currentSystemicMedications: 'ميتفورمين 500 مجم',
+        familyOcularHistory: {
+          glaucoma: true,
+          retinalDisease: false,
+          keratoconus: false,
+          highMyopia: false,
+          cataractEarly: false,
+        },
+        freeTextNotes: '<script>bad</script>ملاحظة طبية مهمة',
+      },
+      doctorActor,
+    );
+
+    const populatedBundle = await loadPatientEmrBundle(patient.id, doctorActor);
+    for (const html of [
+      buildMedicalSummaryHtml(patient, populatedBundle).html,
+      buildEncounterReportHtml(patient, encounter, populatedBundle).html,
+    ]) {
+      expect(html).toContain('بنسلين (طفح جلدي)');
+      expect(html).toContain('حساسية من الغبار');
+      expect(html).toContain('السكري (النوع الثاني)');
+      expect(html).toContain('ارتفاع ضغط الدم');
+      expect(html).toContain('عملية مياه بيضاء عين يمنى');
+      expect(html).toContain('ميتفورمين 500 مجم');
+      expect(html).toContain('المياه الزرقاء (الجلوكوما)');
+      expect(html).toContain('&lt;script&gt;bad&lt;/script&gt;ملاحظة طبية مهمة');
+      expect(html).not.toContain('<script>bad</script>');
+    }
+  });
 });
 

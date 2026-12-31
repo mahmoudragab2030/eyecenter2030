@@ -1,6 +1,6 @@
 
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { cairoTodayStr, addDaysStr, weekdayOf, arabicWeekday, upcomingDates, isDayFull, resolveBookingDate } from './dateUtils';
+import { cairoTodayStr, cairoCurrentHourStartMinutes, addDaysStr, weekdayOf, arabicWeekday, upcomingDates, isDayFull, resolveBookingDate } from './dateUtils';
 import { paymentOptionsFor, filterPaymentMethodsForBranch, receiptError } from './paymentOptions';
 import { canCancelPatientBooking } from './paymentsLog';
 import { createRoot } from 'react-dom/client';
@@ -749,7 +749,7 @@ const BookingModal = ({
     onClose: () => void; 
     doctor?: Doctor | null; 
     services: ServiceItem[];
-    onConfirm: (data: Omit<Booking, 'id' | 'createdAt' | 'status'> & { instapay?: InstapaySubmissionInput }) => void;
+    onConfirm: (data: Omit<Booking, 'id' | 'createdAt' | 'status'> & { instapay?: InstapaySubmissionInput }) => Promise<boolean | void> | void;
     initialData?: Booking | null;
     doctors: Doctor[];
     bookings: Booking[];
@@ -898,6 +898,21 @@ const BookingModal = ({
     const currentSelectedDoctor =
         realtimeDoctors.find(d => d.id === selectedDoctorId);
 
+    // Live clock tick & realtime refresh counter so staff edits stay synced with current Cairo time and live bookings
+    const [nowTick, setNowTick] = useState<number>(() => Date.now());
+    const [availabilityVersion, setAvailabilityVersion] = useState(0);
+    useEffect(() => {
+        if (!isOpen) return;
+        setNowTick(Date.now());
+        const interval = window.setInterval(() => setNowTick(Date.now()), 30_000);
+        const handleRefresh = () => setAvailabilityVersion(v => v + 1);
+        window.addEventListener('barada-realtime-refresh', handleRefresh);
+        return () => {
+            window.clearInterval(interval);
+            window.removeEventListener('barada-realtime-refresh', handleRefresh);
+        };
+    }, [isOpen]);
+
     // Confirmed bookings per hour + exact taken slots for the chosen doctor/date/location (works for visitors too)
     const [hourLoad, setHourLoad] = useState<Record<string, number>>({});
     const [serverTakenSlots, setServerTakenSlots] = useState<string[]>([]);
@@ -923,35 +938,82 @@ const BookingModal = ({
             setServerTakenSlots(taken);
         });
         return () => { cancelled = true; };
-    }, [isOpen, selectedDoctorName, date, currentSelectedLocation?.id]);
-    // Confirmed bookings for the whole day (sum of the hourly counts) vs. the doctor's daily limit
-    const serverDayCount = initialData ? 0 : Object.values(hourLoad).reduce((sum, n) => sum + n, 0);
+    }, [isOpen, selectedDoctorName, date, currentSelectedLocation?.id, availabilityVersion, bookings.length]);
+
+    const isInitialConfirmedBookingOnDayAndDoctor = Boolean(
+        initialData &&
+        initialData.status === 'confirmed' &&
+        date === initialData.date &&
+        (initialData.doctorName || '') === (selectedDoctorName || '')
+    );
+    const isInitialBookingTime = (slotTime: string) =>
+        isInitialConfirmedBookingOnDayAndDoctor &&
+        (initialData?.time || '').trim() === slotTime.trim();
+    const isInitialBookingHour = (hourPart: string, amPmPart: string) => {
+        if (!isInitialConfirmedBookingOnDayAndDoctor || !initialData?.time) return false;
+        const initTrimmed = initialData.time.trim();
+        return initTrimmed.split(':')[0] === hourPart && initTrimmed.split(' ')[1] === amPmPart;
+    };
+
+    // Confirmed bookings for the whole day (excluding only the booking being edited itself) vs. the doctor's daily limit
+    const serverDayCount = Math.max(
+        0,
+        Object.values(hourLoad).reduce((sum, n) => sum + n, 0) -
+            (isInitialConfirmedBookingOnDayAndDoctor ? 1 : 0)
+    );
     const dayFullOnServer = !!currentSelectedDoctor && currentSelectedDoctor.maxPatients > 0 && serverDayCount >= currentSelectedDoctor.maxPatients;
-    const todayStr = cairoTodayStr();
+    const nowDate = new Date(nowTick);
+    const todayStr = cairoTodayStr(nowDate);
+    const currentCairoHourStart = cairoCurrentHourStartMinutes(nowDate);
     const tomorrowStr = addDaysStr(todayStr, 1);
     const editingId = initialData ? initialData.id : undefined;
     const canEditSameDay = Boolean(allowSameDay);
-    const baseDatesWithInitialSameDay = currentSelectedDoctor
-        ? (() => {
-            const raw = (currentSelectedDoctor.availableDates || []).filter(d => {
-                if (canEditSameDay ? d < todayStr : d <= todayStr) return false;
-                return !resolveClinicShiftsForDate(
-                    currentSelectedLocation,
-                    settings.workingHours,
-                    scheduleExceptions,
-                    d
-                ).isClosed;
+    const selectedService = services.find(s => s.title === service);
+    const servicePrice = selectedService?.price || 0;
+    const bookingChannel: 'public' | 'staff' = canEditSameDay ? 'staff' : 'public';
+
+    // Strictly hide expired working days (past dates, or today once all remaining slots for current Cairo time have passed)
+    const isDateBookableForCurrentTime = (
+        d: string,
+        loc: ClinicLocation | null,
+        svc: ServiceItem | undefined = selectedService,
+    ): boolean => {
+        if (!d || d < todayStr) return false;
+        if (d === todayStr) {
+            if (!canEditSameDay) return false;
+            const todayDay = resolveEffectiveShifts({
+                location: loc,
+                workingHours: settings.workingHours,
+                exceptions: scheduleExceptions,
+                service: svc,
+                date: d,
+                channel: 'staff',
             });
-            if (initialData?.date && !raw.includes(initialData.date)) {
-                raw.push(initialData.date);
-            }
-            return raw.sort();
-        })()
+            if (todayDay.isClosed || todayDay.slots.length === 0) return false;
+            return (
+                filterSameDaySlotsFromCurrentHour(todayDay.slots, d, {
+                    todayStr,
+                    currentHourStartMinutes: currentCairoHourStart,
+                }).length > 0
+            );
+        }
+        return !resolveClinicShiftsForDate(
+            loc,
+            settings.workingHours,
+            scheduleExceptions,
+            d,
+        ).isClosed;
+    };
+
+    const baseDatesWithInitialSameDay = currentSelectedDoctor
+        ? (currentSelectedDoctor.availableDates || [])
+            .filter(d => isDateBookableForCurrentTime(d, currentSelectedLocation, selectedService))
+            .sort()
         : [];
     const filteredAvailableDates = baseDatesWithInitialSameDay
         .filter(d => d === initialData?.date || !currentSelectedDoctor || !isDayFull(bookings, currentSelectedDoctor.id, d, currentSelectedDoctor.maxPatients, editingId));
 
-    // A select can display its first option while React still holds another doctor's or workplace's day.
+    // A select can display its first option while React still holds another doctor's, workplace's, or expired day.
     const availableDatesKey = filteredAvailableDates.join(',');
     useEffect(() => {
         if (!isOpen || !hasInitialized.current || !currentSelectedDoctor) return;
@@ -963,10 +1025,6 @@ const BookingModal = ({
         }
     }, [isOpen, selectedDoctorId, currentSelectedLocation?.id, availableDatesKey, date, !!currentSelectedDoctor]);
 
-    // Get service price based on selection
-    const selectedService = services.find(s => s.title === service);
-    const servicePrice = selectedService?.price || 0;
-    
     // Get doctor fee based on selection; 0 for follow-up visits
     const isFollowUpVisit = service.includes('متابعة كشف') || service.includes('متابعة الكشف') || service.includes('متابعة عملية') || service.includes('متابعة العملية');
     const baseDoctorFee = currentSelectedDoctor?.fee || 0;
@@ -983,8 +1041,6 @@ const BookingModal = ({
         window.addEventListener(CONTRACTING_CHANGED_EVENT, load);
         return () => window.removeEventListener(CONTRACTING_CHANGED_EVENT, load);
     }, [isOpen]);
-
-    const bookingChannel: 'public' | 'staff' = canEditSameDay ? 'staff' : 'public';
     const selectableServices = React.useMemo(() => {
         const filtered = services.filter(s => isServiceBookableOnDate(s, undefined, bookingChannel).available);
         if (initialData?.service && !filtered.some(s => s.title === initialData.service)) {
@@ -1016,7 +1072,7 @@ const BookingModal = ({
         if (canEditSameDay && date === todayStr) {
             candidateSlots = filterSameDaySlotsFromCurrentHour(candidateSlots, date, {
                 todayStr,
-                preserveSlot: date === initialData?.date ? initialData?.time : undefined,
+                currentHourStartMinutes: currentCairoHourStart,
             });
         }
 
@@ -1027,7 +1083,7 @@ const BookingModal = ({
 
         return candidateSlots.filter(slot => {
             if (dayFullOnServer || isDayFull(bookings, currentSelectedDoctor.id, date, currentSelectedDoctor.maxPatients, initialData ? initialData.id : undefined)) return false;
-            const isTakenOnServer = !initialData && serverTakenSlots.includes(slot.trim());
+            const isTakenOnServer = serverTakenSlots.includes(slot.trim()) && !isInitialBookingTime(slot);
             const isTaken = isTakenOnServer || bookings.some(b => 
                 b.doctorId === selectedDoctorId && 
                 b.date === date && 
@@ -1046,13 +1102,26 @@ const BookingModal = ({
                 b.time.split(' ')[1] === amPmPart &&
                 !isSameEditedBooking(b)
             ).length;
-            const serverInSameHour = initialData ? 0 : (hourLoad[`${hourPart} ${amPmPart}`] || 0);
+            const serverInSameHour = Math.max(
+                0,
+                (hourLoad[`${hourPart} ${amPmPart}`] || 0) -
+                    (isInitialBookingHour(hourPart, amPmPart) ? 1 : 0)
+            );
             const bookingsInSameHour = Math.max(localInSameHour, serverInSameHour);
             return bookingsInSameHour < currentSelectedDoctor.patientsPerHour;
         });
     };
 
     const availableSlots = getAvailableSlots();
+
+    // Clear stale expired time when editing/booking same-day appointments as Cairo time moves forward
+    useEffect(() => {
+        if (!isOpen || !hasInitialized.current || !canEditSameDay || date !== todayStr || !time) return;
+        const slotMin = parseFlexibleTimeToMinutes(time);
+        if (slotMin >= 0 && slotMin < currentCairoHourStart) {
+            setTime('');
+        }
+    }, [isOpen, canEditSameDay, date, todayStr, time, currentCairoHourStart]);
 
     // Reset time when doctor, location, or date changes (after initial load)
     useEffect(() => {
@@ -1092,8 +1161,11 @@ const BookingModal = ({
             setService(initialData.service);
             setDate(initialData.date);
             setTime(initialData.time);
-            // If doctorId is 0 (null in DB), resolve by matching doctor name
-            const resolvedDoctorId = initialData.doctorId || realtimeDoctors.find(d => d.name === initialData.doctorName)?.id || 0;
+            // Match doctor by ID first, then reliably by name (handles DB UUID hash differences)
+            const matchedDoctor =
+                realtimeDoctors.find(d => d.id === initialData.doctorId) ||
+                realtimeDoctors.find(d => d.name === initialData.doctorName);
+            const resolvedDoctorId = matchedDoctor?.id || initialData.doctorId || 0;
             setSelectedDoctorId(resolvedDoctorId);
             const matchedLoc = activeLocations.find(l => l.id === initialData.locationId) || (activeLocations.length === 1 ? activeLocations[0] : null);
             setSelectedLocationId(matchedLoc?.id || '');
@@ -1122,15 +1194,7 @@ const BookingModal = ({
             setSelectedDoctorId(initialDocId);
             const firstValidDate = preselectedDoctor
                 ? ((preselectedDoctor.availableDates || [])
-                    .filter(d => {
-                        if (canEditSameDay ? d < todayStr : d <= todayStr) return false;
-                        return !resolveClinicShiftsForDate(
-                            defaultLoc,
-                            settings.workingHours,
-                            scheduleExceptions,
-                            d
-                        ).isClosed;
-                    })
+                    .filter(d => isDateBookableForCurrentTime(d, defaultLoc, defaultSvc))
                     .sort()[0] || '')
                 : '';
             setDate(firstValidDate);
@@ -1305,7 +1369,7 @@ const BookingModal = ({
 
         // === منع التداخل أو الحجز المزدوج لنفس الموعد ===
         const isExactSlotBooked =
-            (!initialData && serverTakenSlots.includes(time.trim())) ||
+            (serverTakenSlots.includes(time.trim()) && !isInitialBookingTime(time)) ||
             bookings.some(b =>
                 b.status === 'confirmed' &&
                 b.doctorId === selectedDoctorId &&
@@ -1315,6 +1379,10 @@ const BookingModal = ({
             );
         if (isExactSlotBooked) {
             alert('عذراً، هذا الموعد محجوز بالفعل، يرجى اختيار موعد آخر.');
+            return;
+        }
+        if (canEditSameDay && date === todayStr && !availableSlots.includes(time)) {
+            alert('عذراً، هذا الموعد لم يعد متاحاً حالياً. يرجى اختيار موعد متاح متزامن مع الوقت الحالي.');
             return;
         }
 
@@ -1388,11 +1456,50 @@ const BookingModal = ({
             return;
         }
 
+        // --- When editing an existing booking, save directly without resetting payment status or bouncing to Step 2 ---
+        if (initialData) {
+            void Promise.resolve(onConfirm({
+                patientId: initialData.patientId,
+                patientName: trimmedName,
+                phone,
+                phone2,
+                patientEmail: initialData.patientEmail,
+                address: composedAddress,
+                age: ageNum,
+                governorate,
+                center: center.trim(),
+                notes: bookingNotes.trim() || undefined,
+                bookingType,
+                doctorId: selectedDoctorId,
+                doctorName: currentSelectedDoctor?.name || initialData.doctorName || 'طبيب عام',
+                service,
+                date,
+                time,
+                reminderSent: initialData.reminderSent ?? false,
+                reminderType: initialData.reminderType,
+                contractingCompanyId: bookingType === 'contract' ? contractingId : undefined,
+                contractingDocs: bookingType === 'contract' ? (initialData.contractingDocs || {}) : undefined,
+                paymentMethod: initialData.paymentMethod,
+                paymentStatus: initialData.paymentStatus || 'pending',
+                locationId: currentSelectedLocation?.id || initialData.locationId,
+                locationName: currentSelectedLocation?.name || initialData.locationName,
+                locationAddress:
+                    currentSelectedLocation?.address ||
+                    (settings.addresses || []).map(a => a.trim()).filter(Boolean)[0] ||
+                    initialData.locationAddress,
+                locationGovernorate: currentSelectedLocation?.governorate || initialData.locationGovernorate,
+                locationCity: currentSelectedLocation?.city || initialData.locationCity
+            })).then((res) => {
+                if (res !== false) onClose();
+            });
+            return;
+        }
+
         // --- Logic Layer Separation: Cash vs Contract ---
         if (bookingType === 'contract' && contractingId) {
             // Case: Insurance Patient
-            onConfirm({
-                patientName: name,
+            void Promise.resolve(onConfirm({
+                patientName: trimmedName,
                 phone,
                 phone2,
                 address: composedAddress,
@@ -1411,16 +1518,16 @@ const BookingModal = ({
                 contractingDocs: {},
                 paymentMethod: undefined,
                 paymentStatus: 'pending',
-                locationId: currentSelectedLocation?.id || initialData?.locationId,
-                locationName: currentSelectedLocation?.name || initialData?.locationName,
+                locationId: currentSelectedLocation?.id,
+                locationName: currentSelectedLocation?.name,
                 locationAddress:
                     currentSelectedLocation?.address ||
-                    (settings.addresses || []).map(a => a.trim()).filter(Boolean)[0] ||
-                    initialData?.locationAddress,
-                locationGovernorate: currentSelectedLocation?.governorate || initialData?.locationGovernorate,
-                locationCity: currentSelectedLocation?.city || initialData?.locationCity
+                    (settings.addresses || []).map(a => a.trim()).filter(Boolean)[0],
+                locationGovernorate: currentSelectedLocation?.governorate,
+                locationCity: currentSelectedLocation?.city
+            })).then((res) => {
+                if (res !== false) onClose();
             });
-            onClose();
         } else {
             // Case: Cash/Private Patient
             setStep(2);
@@ -1442,7 +1549,7 @@ const BookingModal = ({
         const composedAddr = `${governorate} - ${center.trim()}`;
         const ageNum = parseInt(age, 10);
 
-        onConfirm({
+        void Promise.resolve(onConfirm({
             patientName: name,
             phone,
             phone2,
@@ -1475,8 +1582,9 @@ const BookingModal = ({
                 declaredAmount: transferAmount.trim() === '' ? undefined : Number(transferAmount),
                 file: evidenceFile
             } : undefined
+        })).then((res) => {
+            if (res !== false) onClose();
         });
-        onClose();
     };
 
     const copyToClipboard = (text: string) => {
@@ -1514,20 +1622,9 @@ const BookingModal = ({
                             const nextLoc = activeLocations.find(l => l.id === nextLocId) || null;
                             if (currentSelectedDoctor) {
                                 const nextDates = (currentSelectedDoctor.availableDates || [])
-                                    .filter(d => {
-                                        if (canEditSameDay ? d < todayStr : d <= todayStr) return false;
-                                        return !resolveClinicShiftsForDate(
-                                            nextLoc,
-                                            settings.workingHours,
-                                            scheduleExceptions,
-                                            d
-                                        ).isClosed;
-                                    })
-                                    .filter(d => d === initialData?.date || !isDayFull(bookings, currentSelectedDoctor.id, d, currentSelectedDoctor.maxPatients, editingId));
-                                if (initialData?.date && !nextDates.includes(initialData.date)) {
-                                    nextDates.push(initialData.date);
-                                }
-                                nextDates.sort();
+                                    .filter(d => isDateBookableForCurrentTime(d, nextLoc, selectedService))
+                                    .filter(d => d === initialData?.date || !isDayFull(bookings, currentSelectedDoctor.id, d, currentSelectedDoctor.maxPatients, editingId))
+                                    .sort();
                                 setDate(resolveBookingDate(date, nextDates));
                             }
                             setTime('');
@@ -6370,7 +6467,7 @@ const handleNavigate = (sectionId: string) => {
     setIsBookingModalOpen(true);
   };
 
-  const handleConfirmBooking = async (data: Omit<Booking, 'id' | 'createdAt' | 'status'> & { instapay?: InstapaySubmissionInput }) => {
+  const handleConfirmBooking = async (data: Omit<Booking, 'id' | 'createdAt' | 'status'> & { instapay?: InstapaySubmissionInput }): Promise<boolean> => {
     try {
       // Find the doctor's UUID from the doctors table (works for both staff and public visitors)
       const doctorData =
@@ -6388,12 +6485,13 @@ const handleNavigate = (sectionId: string) => {
         }
       }
 
-      const bookingData = {
+      const resolvedLocationId = data.locationId || editingBooking?.locationId || null;
+      const bookingData: Record<string, any> = {
         ...(resolvedPatientId ? { patient_id: resolvedPatientId } : {}),
         patient_name: data.patientName,
         phone: data.phone,
         phone2: data.phone2 || null,
-        patient_email: data.patientEmail || null,
+        patient_email: data.patientEmail ?? editingBooking?.patientEmail ?? null,
         address: data.address || null,
         age: data.age ?? null,
         governorate: data.governorate || null,
@@ -6405,19 +6503,30 @@ const handleNavigate = (sectionId: string) => {
         service: data.service,
         date: data.date,
         time: data.time,
-        reminder_sent: data.reminderSent || false,
-        reminder_type: data.reminderType || null,
-        contracting_company_id: data.contractingCompanyId || null,
-        contracting_docs: data.contractingDocs || null,
-        payment_method: data.paymentMethod || null,
-        location_id: data.locationId || null,
-        branch_id: data.locationId || null,
-        location_name: data.locationName || null,
-        location_address: data.locationAddress || null,
-        location_governorate: data.locationGovernorate || null,
-        location_city: data.locationCity || null,
-        status: 'confirmed',
+        contracting_company_id: data.bookingType === 'contract' ? (data.contractingCompanyId || null) : null,
+        location_id: resolvedLocationId,
+        branch_id: resolvedLocationId,
+        location_name: data.locationName || editingBooking?.locationName || null,
+        location_address: data.locationAddress || editingBooking?.locationAddress || null,
+        location_governorate: data.locationGovernorate || editingBooking?.locationGovernorate || null,
+        location_city: data.locationCity || editingBooking?.locationCity || null,
+        status: editingBooking?.status || 'confirmed',
       };
+      if (editingBooking) {
+        if (data.paymentMethod !== undefined) bookingData.payment_method = data.paymentMethod || null;
+        if (data.reminderSent !== undefined) bookingData.reminder_sent = data.reminderSent;
+        if (data.reminderType !== undefined) bookingData.reminder_type = data.reminderType || null;
+        if (data.bookingType === 'contract' && data.contractingDocs !== undefined) {
+          bookingData.contracting_docs = data.contractingDocs;
+        } else if (data.bookingType === 'cash') {
+          bookingData.contracting_docs = null;
+        }
+      } else {
+        bookingData.reminder_sent = data.reminderSent || false;
+        bookingData.reminder_type = data.reminderType || null;
+        bookingData.contracting_docs = data.contractingDocs || null;
+        bookingData.payment_method = data.paymentMethod || null;
+      }
       
       if (editingBooking) {
         // Find the original UUID from realtime data
@@ -6426,34 +6535,53 @@ const handleNavigate = (sectionId: string) => {
           (editingBooking.databaseId && b.id === editingBooking.databaseId)
         );
         const targetBookingId = originalBooking?.id || (currentUser ? editingBooking.databaseId : undefined);
+        const matchesEditedBooking = (b: Booking) =>
+          (Boolean(editingBooking.databaseId) && b.databaseId === editingBooking.databaseId) ||
+          b.id === editingBooking.id;
         
         const applyLocalBookingEdit = () => {
-          setBookings(prev =>
-            prev.map(b =>
-              b.id === editingBooking.id
-                ? {
-                    ...b,
-                    ...data,
-                    patientId: resolvedPatientId || b.patientId,
-                    databaseId: b.databaseId || editingBooking.databaseId,
-                    cancellationToken: b.cancellationToken || editingBooking.cancellationToken,
-                  }
-                : b,
-            ),
-          );
-          setFoundBookings(prev =>
-            prev.map(b =>
-              b.id === editingBooking.id
-                ? {
-                    ...b,
-                    ...data,
-                    patientId: resolvedPatientId || b.patientId,
-                    databaseId: b.databaseId || editingBooking.databaseId,
-                    cancellationToken: b.cancellationToken || editingBooking.cancellationToken,
-                  }
-                : b,
-            ),
-          );
+          const mergeEdited = (b: Booking): Booking => ({
+            ...b,
+            ...data,
+            patientId: resolvedPatientId || b.patientId,
+            databaseId: b.databaseId || editingBooking.databaseId,
+            cancellationToken: b.cancellationToken || editingBooking.cancellationToken,
+            paymentMethod: data.paymentMethod ?? b.paymentMethod,
+            paymentStatus: b.paymentStatus || data.paymentStatus,
+            reminderSent: data.reminderSent ?? b.reminderSent,
+            reminderType: data.reminderType ?? b.reminderType,
+            contractingCompanyId: data.bookingType === 'contract' ? (data.contractingCompanyId ?? b.contractingCompanyId) : undefined,
+            contractingCompanyName: data.bookingType === 'contract'
+              ? (publicContractingCompanies.find(c => c.id === data.contractingCompanyId)?.name ?? b.contractingCompanyName)
+              : undefined,
+            contractingDocs: data.bookingType === 'contract' ? (data.contractingDocs ?? b.contractingDocs) : undefined,
+            locationId: resolvedLocationId || b.locationId,
+            locationName: data.locationName || b.locationName,
+            locationAddress: data.locationAddress || b.locationAddress,
+            locationGovernorate: data.locationGovernorate || b.locationGovernorate,
+            locationCity: data.locationCity || b.locationCity,
+            updatedAt: new Date().toISOString(),
+          });
+          setBookings(prev => prev.map(b => (matchesEditedBooking(b) ? mergeEdited(b) : b)));
+          setFoundBookings(prev => prev.map(b => (matchesEditedBooking(b) ? mergeEdited(b) : b)));
+        };
+
+        const syncAfterBookingEdit = () => {
+          void refreshData();
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('barada-realtime-refresh'));
+          }
+          if (hasSearchedBookings) {
+            const normalizedSearch = searchPhone.replace(/\D/g, '').trim();
+            if (normalizedSearch.length >= 11) {
+              const matchesSearch =
+                data.phone.replace(/\D/g, '') === normalizedSearch ||
+                (data.phone2 || '').replace(/\D/g, '') === normalizedSearch;
+              if (matchesSearch) {
+                void performBookingSearch(normalizedSearch, true);
+              }
+            }
+          }
         };
 
         if (targetBookingId) {
@@ -6470,10 +6598,7 @@ const handleNavigate = (sectionId: string) => {
             
           if (error) throw error;
           applyLocalBookingEdit();
-          void refreshData();
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('barada-realtime-refresh'));
-          }
+          syncAfterBookingEdit();
           addNotification('تم تعديل الحجز', `تم تعديل حجز المريض ${data.patientName} بنجاح`, 'success');
         } else if (editingBooking.databaseId && editingBooking.cancellationToken) {
           const { data: rescheduled, error } = await supabase.rpc('reschedule_patient_booking' as any, {
@@ -6485,15 +6610,11 @@ const handleNavigate = (sectionId: string) => {
             throw error || new Error('Reschedule denied');
           }
           applyLocalBookingEdit();
-          void refreshData();
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('barada-realtime-refresh'));
-          }
+          syncAfterBookingEdit();
           addNotification('تم تعديل الحجز', `تم تعديل حجز المريض ${data.patientName} بنجاح`, 'success');
         } else {
-          // Fallback to local update if UUID/token not found
-          applyLocalBookingEdit();
-          addNotification('تم تعديل الحجز', `تم تعديل حجز المريض ${data.patientName} بنجاح`, 'success');
+          alert('عذراً، لا يمكن حفظ التعديل على هذا الحجز من هذا الجهاز لعدم توفر رمز التحقق. يرجى التواصل مع المركز لتعديل البيانات.');
+          return false;
         }
       } else {
         const newBookingId = crypto.randomUUID();
@@ -6541,6 +6662,10 @@ const handleNavigate = (sectionId: string) => {
           }
         }
       }
+      setIsBookingModalOpen(false);
+      setSelectedOffer(null);
+      setEditingBooking(null);
+      return true;
     } catch (error: any) {
       console.error('Error saving booking:', error);
       const translated = translateLocationBookingError(String(error?.message || ''));
@@ -6549,10 +6674,8 @@ const handleNavigate = (sectionId: string) => {
       } else {
         alert('حدث خطأ أثناء حفظ الحجز. يرجى المحاولة مرة أخرى.');
       }
+      return false;
     }
-    setIsBookingModalOpen(false);
-    setSelectedOffer(null);
-    setEditingBooking(null);
   };
 
   const handleCreateStaffBooking = async (payload: StaffBookingSubmitPayload) => {
@@ -6924,6 +7047,23 @@ const handleNavigate = (sectionId: string) => {
               const match = remoteByKey.get(local.databaseId || `id:${local.id}`);
               if (!match) return local;
               if (
+                local.patientName === match.patientName &&
+                local.phone === match.phone &&
+                (local.phone2 || '') === (match.phone2 || '') &&
+                local.age === match.age &&
+                (local.governorate || '') === (match.governorate || '') &&
+                (local.center || '') === (match.center || '') &&
+                (local.address || '') === (match.address || '') &&
+                (local.notes || '') === (match.notes || '') &&
+                local.doctorId === match.doctorId &&
+                local.doctorName === match.doctorName &&
+                local.service === match.service &&
+                local.date === match.date &&
+                local.time === match.time &&
+                local.bookingType === match.bookingType &&
+                local.contractingCompanyId === match.contractingCompanyId &&
+                (local.locationId || '') === (match.locationId || '') &&
+                (local.locationName || '') === (match.locationName || '') &&
                 local.paymentStatus === match.paymentStatus &&
                 local.billingStatus === match.billingStatus &&
                 local.instapayStatus === match.instapayStatus &&

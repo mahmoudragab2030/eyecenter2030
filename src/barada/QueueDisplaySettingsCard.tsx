@@ -252,7 +252,7 @@ export const QueueDisplaySettingsCard: React.FC<QueueDisplaySettingsCardProps> =
       )}
 
       <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-[11px] font-bold text-sky-900">
-        حماية الخصوصية: تعرض شاشة الانتظار العامة أرقام الأدوار والحالات العامة فقط دون أي أسماء مرضى أو أرقام هواتف أو بيانات طبية أو مؤقتات قطرات التوسيع.
+        حماية الخصوصية: تعرض شاشة الانتظار العامة أرقام الأدوار وأسماء المرضى والحالات العامة فقط دون أرقام الهواتف أو الأكواد أو البيانات الطبية أو مؤقتات قطرات التوسيع.
       </div>
     </div>
   );

@@ -490,4 +490,146 @@ describe('Settings Clinic Address & Working Hours Linked to Booking', () => {
     expect(screen.getByRole('option', { name: /2027-01-02/ })).toBeTruthy();
     expect(screen.getByRole('option', { name: /2027-01-03/ })).toBeTruthy();
   });
+
+  it('hides today from offered dates once all working hours for today have ended in Cairo time', () => {
+    vi.useFakeTimers();
+    try {
+      // 2026-12-30 16:30 UTC = 18:30 Cairo (UTC+2) -> shift 09:00-17:00 has already ended
+      vi.setSystemTime(new Date('2026-12-30T16:30:00Z'));
+
+      const locEnded: ClinicLocation = {
+        id: 'loc-ended',
+        name: 'فرع الصباح',
+        branchCode: 'AM',
+        isMain: true,
+        displayOrder: 1,
+        governorate: 'الأقصر',
+        city: 'الأقصر',
+        address: 'شارع التلفزيون',
+        phone: '01000000001',
+        whatsappNumber: '',
+        email: '',
+        mapLocationUrl: '',
+        branchSettings: {},
+        isActive: true,
+        weeklySchedule: {
+          '6': { enabled: true, shifts: [{ start: '09:00', end: '17:00' }] },
+          '0': { enabled: true, shifts: [{ start: '09:00', end: '17:00' }] },
+          '1': { enabled: true, shifts: [{ start: '09:00', end: '17:00' }] },
+          '2': { enabled: true, shifts: [{ start: '09:00', end: '17:00' }] },
+          '3': { enabled: true, shifts: [{ start: '09:00', end: '17:00' }] },
+          '4': { enabled: true, shifts: [{ start: '09:00', end: '17:00' }] },
+          '5': { enabled: false, shifts: [] },
+        },
+        notes: '',
+      };
+
+      render(
+        <StaffBookingModal
+          isOpen={true}
+          onClose={vi.fn()}
+          doctors={[
+            {
+              id: 1,
+              name: 'د. أحمد',
+              fee: 300,
+              maxPatients: 20,
+              patientsPerHour: 4,
+              availableDates: ['2026-12-29', '2026-12-30', '2026-12-31'],
+            },
+          ]}
+          services={[{ title: 'كشف عيون شامل', price: 200 }]}
+          bookings={[]}
+          contractingList={[]}
+          staffMembers={[]}
+          locations={[locEnded]}
+          workingHours={{ weekdays: '09:00 صباحاً - 05:00 مساءً', friday: 'مغلق' }}
+          clinicAddress="شارع التلفزيون"
+          currentUser={{ role: 'admin', permissions: [] } as any}
+          actor={{ userId: 'u1', name: 'المدير' }}
+          inputClass="input"
+          onSubmitBooking={vi.fn()}
+        />,
+      );
+
+      // Yesterday and ended today must NOT be displayed; tomorrow MUST be shown and selected
+      expect(screen.queryByRole('option', { name: /2026-12-29/ })).toBeNull();
+      expect(screen.queryByRole('option', { name: /2026-12-30/ })).toBeNull();
+      expect(screen.getByRole('option', { name: /2026-12-31/ })).toBeTruthy();
+      expect((screen.getByDisplayValue(/2026-12-31/) as HTMLSelectElement).value).toBe('2026-12-31');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps today visible when working hours are still open and hides elapsed slots', () => {
+    vi.useFakeTimers();
+    try {
+      // 2026-12-30 13:20 UTC = 15:20 Cairo (UTC+2) -> current hour start is 15:00 (03:00 م)
+      vi.setSystemTime(new Date('2026-12-30T13:20:00Z'));
+
+      const locOpen: ClinicLocation = {
+        id: 'loc-open',
+        name: 'فرع اليوم',
+        branchCode: 'DAY',
+        isMain: true,
+        displayOrder: 1,
+        governorate: 'الأقصر',
+        city: 'الأقصر',
+        address: 'شارع التلفزيون',
+        phone: '01000000001',
+        whatsappNumber: '',
+        email: '',
+        mapLocationUrl: '',
+        branchSettings: {},
+        isActive: true,
+        weeklySchedule: {
+          '6': { enabled: true, shifts: [{ start: '13:00', end: '17:00' }] },
+          '0': { enabled: true, shifts: [{ start: '13:00', end: '17:00' }] },
+          '1': { enabled: true, shifts: [{ start: '13:00', end: '17:00' }] },
+          '2': { enabled: true, shifts: [{ start: '13:00', end: '17:00' }] },
+          '3': { enabled: true, shifts: [{ start: '13:00', end: '17:00' }] },
+          '4': { enabled: true, shifts: [{ start: '13:00', end: '17:00' }] },
+          '5': { enabled: false, shifts: [] },
+        },
+        notes: '',
+      };
+
+      render(
+        <StaffBookingModal
+          isOpen={true}
+          onClose={vi.fn()}
+          doctors={[
+            {
+              id: 1,
+              name: 'د. أحمد',
+              fee: 300,
+              maxPatients: 20,
+              patientsPerHour: 4,
+              availableDates: ['2026-12-30', '2026-12-31'],
+            },
+          ]}
+          services={[{ title: 'كشف عيون شامل', price: 200 }]}
+          bookings={[]}
+          contractingList={[]}
+          staffMembers={[]}
+          locations={[locOpen]}
+          workingHours={{ weekdays: '01:00 مساءً - 05:00 مساءً', friday: 'مغلق' }}
+          clinicAddress="شارع التلفزيون"
+          currentUser={{ role: 'admin', permissions: [] } as any}
+          actor={{ userId: 'u1', name: 'المدير' }}
+          inputClass="input"
+          onSubmitBooking={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByRole('option', { name: /2026-12-30/ })).toBeTruthy();
+      expect(screen.queryByRole('option', { name: '01:00 م' })).toBeNull();
+      expect(screen.queryByRole('option', { name: '02:30 م' })).toBeNull();
+      expect(screen.getByRole('option', { name: '03:00 م' })).toBeTruthy();
+      expect(screen.getByRole('option', { name: '04:30 م' })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

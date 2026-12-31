@@ -330,21 +330,22 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
     });
     expect(error).toBeNull();
     const rawStr = JSON.stringify(rawRpc);
-    expect(rawStr).not.toContain('سري للغاية');
     expect(rawStr).not.toContain('010998877');
     expect(rawStr).not.toContain('معلومة طبية سرية');
     expect(rawStr).not.toContain('dilation');
     expect(rawStr).not.toContain('patient_phone');
-    expect(rawStr).not.toContain('patient_name');
     expect(rawStr).not.toContain('patient_code');
     expect(rawStr).not.toContain('booking_id');
+    expect(rawStr).toContain('patient_name');
 
     const page1 = await fetchPublicQueueDisplay({ limit: 4, offset: 0 });
     expect(page1.displayEnabled).toBe(true);
     expect(page1.currentCalled.length).toBe(Math.min(6, baseCalledCount + 1));
     const salimItem = page1.currentCalled.find((item) => item.queueNumber === calledSalim?.queueNumber);
     expect(salimItem?.roomLabel).toBe('عيادة 3');
+    expect(salimItem?.patientName).toBe(calledSalim?.patientName);
     expect(page1.upcoming).toHaveLength(4);
+    expect(page1.upcoming.every((item) => Boolean(item.patientName))).toBe(true);
     expect(page1.pagination.totalUpcoming).toBe(baseUpcoming + 14);
     // Independent aggregate counts cover ALL waiting entries, NOT just page slice
     expect(page1.stats.waitingCount).toBe(baseWaiting + 15);
@@ -457,7 +458,7 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
     await waitFor(() => {
       expect(screen.getByTestId('current-called-number').textContent).toContain(`#${e.queueNumber}`);
     });
-    expect(document.body.textContent).not.toContain('اسم يجب ألا يظهر');
+    expect(screen.getByTestId('current-called-name').textContent).toContain('اسم يجب ألا يظهر');
     expect(document.body.textContent).not.toContain('01511122233');
     expect(document.body.textContent).toContain('عيادة 5');
 
@@ -540,19 +541,22 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
 
     const snapshot = await fetchPublicQueueDisplay({ limit: 50, offset: 0 });
     const serialized = JSON.stringify(snapshot);
-    expect(serialized).not.toContain('مريض محجوز سري');
-    expect(serialized).not.toContain('مريض واصل داخل الكشف');
-    expect(serialized).not.toContain('مريض واصل بالانتظار');
+    expect(serialized).toContain('مريض محجوز سري');
+    expect(serialized).toContain('مريض واصل داخل الكشف');
+    expect(serialized).toContain('مريض واصل بالانتظار');
     expect(serialized).not.toContain('010776655');
 
     const examItem = snapshot.currentCalled.find((item) => item.queueNumber === arrivedEntry.queueNumber);
     expect(examItem).toBeDefined();
+    expect(examItem?.patientName).toBe('مريض واصل داخل الكشف');
     expect(examItem?.publicStage).toBe('داخل الكشف');
 
     const arrivedIdx = snapshot.upcoming.findIndex((item) => item.queueNumber === waitingArrived.queueNumber);
     const bookedIdx = snapshot.upcoming.findIndex((item) => item.queueNumber === bookedEntry.queueNumber);
     expect(arrivedIdx).toBeGreaterThanOrEqual(0);
     expect(bookedIdx).toBeGreaterThan(arrivedIdx);
+    expect(snapshot.upcoming[arrivedIdx].patientName).toBe('مريض واصل بالانتظار');
+    expect(snapshot.upcoming[bookedIdx].patientName).toBe('مريض محجوز سري');
     expect(snapshot.upcoming[bookedIdx].publicStage).toBe('بانتظار الوصول');
   });
 
@@ -586,7 +590,8 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
     const syncedItem = snapshot.upcoming.find((item) => item.queueNumber === crossTabQueueNumber);
     expect(syncedItem).toBeDefined();
     expect(syncedItem?.doctorName).toBe('د. مزامنة');
-    expect(JSON.stringify(snapshot)).not.toContain('اسم سري بين التبويبات');
+    expect(syncedItem?.patientName).toBe('اسم سري بين التبويبات');
+    expect(JSON.stringify(snapshot)).not.toContain('01999998888');
   });
 
   it('ships additive migration 0055 keeping visibility fixes non-destructive and SECURITY DEFINER', () => {
@@ -602,5 +607,47 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
     expect(sqlWithoutComments).toMatch(/SET\s+search_path\s*=\s*public/i);
     expect(sqlWithoutComments).toContain('بانتظار الوصول');
     expect(sqlWithoutComments).toContain('داخل الكشف');
+  });
+
+  it('ships additive migration 0059 exposing patient_name and active queue entries on public display', () => {
+    const sqlPath = path.resolve(
+      process.cwd(),
+      'drizzle/migrations/0059_public_queue_display_sync_and_names.sql',
+    );
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    const sqlWithoutComments = sql.replace(/--.*$/gm, '');
+    expect(sqlWithoutComments).not.toMatch(/\bDROP\s+TABLE\b/i);
+    expect(sqlWithoutComments).not.toMatch(/\bTRUNCATE\b/i);
+    expect(sqlWithoutComments).toMatch(/SECURITY\s+DEFINER/i);
+    expect(sqlWithoutComments).toMatch(/SET\s+search_path\s*=\s*public/i);
+    expect(sqlWithoutComments).toContain("'patient_name'");
+    expect(sqlWithoutComments).not.toContain("'patient_phone'");
+  });
+
+  it('updates PublicQueueDisplay immediately on BroadcastChannel and realtime events with patient name', async () => {
+    const today = cairoTodayStr();
+    render(<PublicQueueDisplay />);
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('الأدوار القادمة');
+    });
+
+    const added = await createOrGetQueueEntryFromBookingOrPatient(
+      ADMIN_USER,
+      {
+        queueDate: today,
+        walkInName: 'مريض فوري مباشر',
+        walkInPhone: '01044332211',
+        doctorName: 'د. فوري',
+        roomLabel: 'عيادة 7',
+        initialStatus: 'وصل المريض',
+      },
+      ADMIN_ACTOR,
+    );
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('مريض فوري مباشر');
+      expect(document.body.textContent).toContain(`#${added.queueNumber}`);
+    });
+    expect(document.body.textContent).not.toContain('01044332211');
   });
 });

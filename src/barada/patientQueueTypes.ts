@@ -333,9 +333,10 @@ export interface QueuePeriodComparison {
   metrics: QueuePeriodMetricDelta[];
 }
 
-/** Strict non-PII payload returned by public.get_public_queue_display RPC */
+/** Payload returned by public.get_public_queue_display RPC (names included, phones/medical data excluded) */
 export interface PublicQueueDisplayItem {
   queueNumber: number;
+  patientName?: string;
   calledAt?: string;
   callCount?: number;
   doctorName?: string;

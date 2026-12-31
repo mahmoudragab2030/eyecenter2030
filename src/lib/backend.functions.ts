@@ -648,7 +648,7 @@ export const lookupPatientBookings = createServerFn({ method: "POST" })
       const { data: rows, error } = await db
         .from("bookings")
         .select(
-          "id, patient_id, patient_name, phone, phone2, patient_email, address, age, governorate, center, notes, booking_type, doctor_id, doctor_name, service, date, time, status, created_at, reminder_sent, reminder_type, contracting_company_id, contracting_docs, payment_method, payment_status",
+          "id, patient_id, patient_name, phone, phone2, patient_email, address, age, governorate, center, notes, booking_type, doctor_id, doctor_name, service, date, time, status, created_at, reminder_sent, reminder_type, contracting_company_id, contracting_docs, payment_method, payment_status, location_id, location_name, location_address, location_governorate, location_city",
         )
         .or(`phone.eq.${cleanPhone},phone2.eq.${cleanPhone}`)
         .order("created_at", { ascending: false });

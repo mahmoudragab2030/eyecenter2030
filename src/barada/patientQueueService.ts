@@ -2099,6 +2099,11 @@ export async function fetchPublicQueueDisplay(options?: {
 
   const sanitizeItem = (item: any): PublicQueueDisplayItem => ({
     queueNumber: Number(item?.queue_number ?? item?.queueNumber ?? 0),
+    patientName:
+      typeof (item?.patient_name ?? item?.patientName) === 'string' &&
+      String(item?.patient_name ?? item?.patientName).trim()
+        ? String(item?.patient_name ?? item?.patientName).trim()
+        : undefined,
     calledAt: item?.called_at ? String(item.called_at) : undefined,
     callCount: item?.call_count !== undefined ? Number(item.call_count) : undefined,
     doctorName: item?.doctor_name ? String(item.doctor_name) : undefined,

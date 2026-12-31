@@ -1765,9 +1765,20 @@ function emitMockRealtime(
   newRow: Row = {},
   oldRow: Row = {},
 ) {
-  if (mockRealtimeListeners.size === 0) return;
+  const isQueueTable =
+    tableName === "patient_queue_entries" || tableName === "patient_queue_settings";
+  if (mockRealtimeListeners.size === 0 && !isQueueTable) return;
   const snapshot = Array.from(mockRealtimeListeners);
   setTimeout(() => {
+    if (isQueueTable && typeof BroadcastChannel !== "undefined") {
+      try {
+        const ch = new BroadcastChannel("barada-queue-display");
+        ch.postMessage({ table: tableName, eventType, at: Date.now() });
+        ch.close();
+      } catch {
+        // Ignore BroadcastChannel errors in restricted environments
+      }
+    }
     for (const listener of snapshot) {
       if (!mockRealtimeListeners.has(listener)) continue;
       if (listener.table && listener.table !== "*" && listener.table !== tableName) continue;
@@ -1791,14 +1802,19 @@ const tables: Record<string, Row[]> = hydrateMockTables();
 
 function syncMockTablesFromStorage() {
   if (typeof window === "undefined") return;
-  const fresh = hydrateMockTables();
-  for (const key of Object.keys(tables)) {
-    if (!(key in fresh)) {
-      delete tables[key];
+  try {
+    const raw = window.localStorage.getItem(MOCK_TABLES_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    for (const [tableName, rows] of Object.entries(parsed)) {
+      if (tableName === "payment_gateway_secrets") continue;
+      if (Array.isArray(rows)) {
+        tables[tableName] = cloneMockValue(rows as Row[]);
+      }
     }
-  }
-  for (const [key, value] of Object.entries(fresh)) {
-    tables[key] = value;
+  } catch {
+    // ignore corrupted local storage
   }
 }
 
@@ -2491,6 +2507,11 @@ function makeQueryBuilder(tableName: string) {
       }
       if (tableName === "profiles") syncProfilesToMockAuth(items);
       persistMockTables();
+      if (tableName === "patient_queue_entries" || tableName === "patient_queue_settings") {
+        for (const item of items) {
+          emitMockRealtime(tableName, "UPDATE", item, {});
+        }
+      }
       if (singleMode) return { data: items[0] ?? null, error: null };
       return { data: items, error: null };
     }
@@ -7125,14 +7146,8 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
           const safeLimit = Math.min(Math.max(Number(safeParams._limit ?? defaultLimit), 1), 50);
           const safeOffset = Math.max(Math.floor(Number(safeParams._offset || 0)), 0);
 
-          const waitingStages = new Set([
-            "وصل المريض",
-            "تم التسجيل والاستقبال",
-            "في انتظار الطبيب",
-            "في انتظار الفحوصات",
-            "العودة للطبيب",
-          ]);
           const inProgressStages = new Set(["داخل الكشف", "داخل الفحوصات"]);
+          const terminalStatuses = new Set(["تم إنهاء الزيارة", "لم يحضر", "تم إلغاء الزيارة"]);
 
           const mapPublicStage = (stage: unknown, isCalled: boolean) => {
             if (isCalled) return "جاري النداء";
@@ -7158,12 +7173,12 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
             (q) => String(q.queue_date || "").slice(0, 10) === today,
           );
 
-          const isWaitingRow = (q: Row) =>
-            (q.primary_status === "وصل المريض" && waitingStages.has(String(q.current_stage || ""))) ||
-            q.primary_status === "تم الحجز";
-
           const isInProgressRow = (q: Row) =>
             q.primary_status === "وصل المريض" && inProgressStages.has(String(q.current_stage || ""));
+
+          const isWaitingRow = (q: Row) =>
+            (q.primary_status === "وصل المريض" || q.primary_status === "تم الحجز") &&
+            !isInProgressRow(q);
 
           const waitingCount = todayEntries.filter(isWaitingRow).length;
           const inProgressCount = todayEntries.filter(isInProgressRow).length;
@@ -7188,10 +7203,12 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
 
           const buildSafeItem = (q: Row, isCalled: boolean) => {
             const roomRaw = String(q.room_label || doctorRooms[String(q.doctor_name || "")] || "").trim();
+            const nameRaw = String(q.patient_name || "").trim();
             const item: Record<string, unknown> = {
               queue_number: Number(q.queue_number || 0),
               is_priority: String(q.priority_level || "normal") !== "normal",
             };
+            if (nameRaw) item.patient_name = nameRaw;
             if (isCalled) {
               if (q.called_at) item.called_at = String(q.called_at);
               item.call_count = Number(q.call_count || 1);
@@ -7213,8 +7230,8 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
             ? todayEntries
                 .filter(
                   (q) =>
-                    q.primary_status === "وصل المريض" &&
-                    (Boolean(q.is_called) || inProgressStages.has(String(q.current_stage || ""))),
+                    !terminalStatuses.has(String(q.primary_status || "")) &&
+                    (Boolean(q.is_called) || isInProgressRow(q)),
                 )
                 .sort((a, b) => {
                   const ca = a.is_called ? 1 : 0;
