@@ -603,6 +603,42 @@ describe('HR Mobile Biometric Attendance & Employee Self-Service Portal', () => 
       latitude: 30.0444,
       longitude: 31.2357,
     });
+
+    // Additional official Google share/location links
+    expect(normalizeGoogleMapsUrl('https://goo.gl/AbC123xyz')).toBe('https://goo.gl/AbC123xyz');
+    expect(normalizeGoogleMapsUrl('https://g.co/kgs/AbC123xyz')).toBe('https://g.co/kgs/AbC123xyz');
+    expect(normalizeGoogleMapsUrl('https://g.co/maps/AbC123xyz')).toBe('https://g.co/maps/AbC123xyz');
+    expect(normalizeGoogleMapsUrl('g.co/kgs/AbC123xyz')).toBe('https://g.co/kgs/AbC123xyz');
+    expect(normalizeGoogleMapsUrl('https://business.google.com/v/barada')).toBe(
+      'https://business.google.com/v/barada',
+    );
+    expect(normalizeGoogleMapsUrl('https://earth.google.com/web/search/Cairo')).toBe(
+      'https://earth.google.com/web/search/Cairo',
+    );
+    expect(normalizeGoogleMapsUrl('https://www.google.com/local/place/fid/0x1458:0x123')).toBe(
+      'https://www.google.com/local/place/fid/0x1458:0x123',
+    );
+    expect(normalizeGoogleMapsUrl('https://www.google.com/search?q=clinic&kgmid=/g/123')).toBe(
+      'https://www.google.com/search?q=clinic&kgmid=/g/123',
+    );
+    expect(normalizeGoogleMapsUrl('https://www.google.com/search?q=clinic&ludocid=12345')).toBe(
+      'https://www.google.com/search?q=clinic&ludocid=12345',
+    );
+    expect(normalizeGoogleMapsUrl('https://www.google.com/search?q=clinic&tbm=lcl')).toBe(
+      'https://www.google.com/search?q=clinic&tbm=lcl',
+    );
+    expect(normalizeGoogleMapsUrl('https://www.google.com/search?q=clinic#lrd=0x1458:0x123,1')).toBe(
+      'https://www.google.com/search?q=clinic#lrd=0x1458:0x123,1',
+    );
+    expect(normalizeGoogleMapsUrl('https\uFF1A//maps.app.goo.gl/AbC123xyz')).toBe(
+      'https://maps.app.goo.gl/AbC123xyz',
+    );
+    expect(normalizeGoogleMapsUrl('«https://maps.app.goo.gl/AbC123xyz»')).toBe(
+      'https://maps.app.goo.gl/AbC123xyz',
+    );
+    expect(normalizeGoogleMapsUrl('https://www.google.com/search?q=weather')).toBeNull();
+    expect(normalizeGoogleMapsUrl('https://g.co/other/abc')).toBeNull();
+    expect(normalizeGoogleMapsUrl('https://goo.gl/')).toBeNull();
   });
 
   it('saves and reloads mobile attendance settings enabled with a Google Maps link only (no coordinates)', async () => {

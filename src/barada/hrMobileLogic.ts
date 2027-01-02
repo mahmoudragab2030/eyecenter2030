@@ -442,29 +442,53 @@ export function parseWorkplaceCoordsInput(raw: string): { latitude: number; long
 }
 
 export function isShortGoogleMapsUrl(raw: string): boolean {
-  return /(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.page|share\.google)/i.test(
+  return /(?:maps\.app\.goo\.gl|goo\.gl\/|g\.co\/(?:kgs|maps)|g\.page|share\.google)/i.test(
     stripInvisibleChars(raw).trim(),
   );
 }
+
+const normalizeFullWidthUrlChars = (raw: string): string =>
+  stripInvisibleChars(raw)
+    .replace(/\uFF1A/g, ':')
+    .replace(/\uFF0F/g, '/')
+    .replace(/\uFF0E/g, '.')
+    .replace(/\uFF1F/g, '?')
+    .replace(/\uFF1D/g, '=')
+    .replace(/\uFF06/g, '&')
+    .replace(/\uFF03/g, '#');
 
 const GOOGLE_TLD_PATTERN = '(?:com|[a-z]{2}|(?:com|co|org|net)\\.[a-z]{2})';
 const MAPS_GOOGLE_HOST_RX = new RegExp(`^(?:www\\.|m\\.)?maps\\.google\\.${GOOGLE_TLD_PATTERN}$`);
 const GOOGLE_HOST_RX = new RegExp(`^(?:www\\.|m\\.)?google\\.${GOOGLE_TLD_PATTERN}$`);
 
 const BARE_MAPS_URL_RX = new RegExp(
-  `(?:^|[^a-zA-Z0-9._\\-/@])((?:www\\.|m\\.)?(?:maps\\.app\\.goo\\.gl|goo\\.gl\\/maps|g\\.page|share\\.google|maps\\.google\\.${GOOGLE_TLD_PATTERN}|google\\.${GOOGLE_TLD_PATTERN}\\/maps)[^\\s<>"'،؛]*)`,
+  `(?:^|[^a-zA-Z0-9._\\-/@])((?:www\\.|m\\.)?(?:maps\\.app\\.goo\\.gl|goo\\.gl\\/|g\\.co\\/(?:kgs|maps)|g\\.page|share\\.google|business\\.google\\.com|earth\\.google\\.com|maps\\.google\\.${GOOGLE_TLD_PATTERN}|google\\.${GOOGLE_TLD_PATTERN}\\/(?:maps|local))[^\\s<>"'،؛؟»”’]*)`,
   'gi',
 );
 
+const LOCAL_SEARCH_PARAM_KEYS = ['kgmid', 'ludocid', 'lqi', 'rlimm', 'placeid', 'ftid', 'ibp'];
+
+const isLocalGoogleSearchUrl = (parsed: URL): boolean => {
+  const sp = parsed.searchParams;
+  if (LOCAL_SEARCH_PARAM_KEYS.some((k) => sp.has(k))) return true;
+  if (sp.get('tbm') === 'lcl' || sp.get('udm') === '1') return true;
+  const hash = parsed.hash.toLowerCase();
+  return hash.startsWith('#lrd') || hash.startsWith('#lpg') || hash.startsWith('#lpstate');
+};
+
 const cleanExtractedUrl = (token: string): string =>
-  token.replace(/&amp;/gi, '&').replace(/[.,;:!?)'"\]،؛]+$/g, '');
+  token.replace(/&amp;/gi, '&').replace(/[.,;:!?)'"\]»”’،؛؟]+$/g, '');
 
 const validateGoogleMapsUrlCandidate = (candidate: string, depth = 0): string | null => {
   if (!candidate || depth > 1) return null;
-  let normalized = cleanExtractedUrl(candidate.trim());
+  let normalized = cleanExtractedUrl(normalizeFullWidthUrlChars(candidate).trim());
   if (!normalized) return null;
   if (!/^https?:\/\//i.test(normalized)) {
-    if (/^(?:www\.|m\.)?(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.page|share\.google|maps\.google\.|google\.)/i.test(normalized)) {
+    if (
+      /^(?:www\.|m\.)?(?:maps\.app\.goo\.gl|goo\.gl\/|g\.co\/(?:kgs|maps)|g\.page|share\.google|business\.google\.com|earth\.google\.com|maps\.google\.|google\.)/i.test(
+        normalized,
+      )
+    ) {
       normalized = `https://${normalized}`;
     } else {
       return null;
@@ -490,27 +514,33 @@ const validateGoogleMapsUrlCandidate = (candidate: string, depth = 0): string | 
   const isAllowed =
     host === 'maps.app.goo.gl' ||
     host === 'www.maps.app.goo.gl' ||
-    (host === 'goo.gl' && (path === '/maps' || path.startsWith('/maps/'))) ||
+    (host === 'goo.gl' && path.length > 1) ||
+    (host === 'g.co' && (path === '/maps' || path.startsWith('/maps/') || path.startsWith('/kgs/'))) ||
     host === 'g.page' ||
     host === 'www.g.page' ||
     host === 'share.google' ||
+    host === 'business.google.com' ||
+    host === 'earth.google.com' ||
     MAPS_GOOGLE_HOST_RX.test(host) ||
-    (GOOGLE_HOST_RX.test(host) && (path === '/maps' || path.startsWith('/maps/')));
+    (GOOGLE_HOST_RX.test(host) && (path === '/maps' || path.startsWith('/maps/'))) ||
+    (GOOGLE_HOST_RX.test(host) && (path === '/local' || path.startsWith('/local/'))) ||
+    (GOOGLE_HOST_RX.test(host) && path === '/search' && isLocalGoogleSearchUrl(parsed));
 
   if (!isAllowed) return null;
   const result = parsed.toString();
-  return result.length <= 4096 ? result : null;
+  return result.length <= 8192 ? result : null;
 };
 
 /**
  * Validates and normalizes a pasted Google Maps link (including short links like maps.app.goo.gl,
- * goo.gl/maps, g.page, share.google, iframe embed snippets, shared mobile text containing a link,
- * and place URLs without coordinates). Strictly allows only http/https Google Maps hosts.
+ * goo.gl, g.co/kgs, g.co/maps, g.page, share.google, business.google.com, earth.google.com,
+ * Google Search local/place cards, iframe embed snippets, shared mobile text containing a link,
+ * and place URLs without coordinates). Strictly allows only http/https Google location hosts.
  */
 export function normalizeGoogleMapsUrl(raw: string): string | null {
   if (!raw) return null;
-  const cleaned = stripInvisibleChars(raw).trim();
-  if (!cleaned || cleaned.length > 4096) return null;
+  const cleaned = normalizeFullWidthUrlChars(raw).trim();
+  if (!cleaned || cleaned.length > 8192) return null;
 
   const candidates: string[] = [];
 
@@ -521,13 +551,13 @@ export function normalizeGoogleMapsUrl(raw: string): string | null {
   }
 
   // 2. Explicit http(s) URLs embedded anywhere in shared text
-  const explicitUrls = cleaned.match(/https?:\/\/[^\s<>"'،؛]+/gi);
+  const explicitUrls = cleaned.match(/https?:\/\/[^\s<>"'،؛؟»”’]+/gi);
   if (explicitUrls) {
     candidates.push(...explicitUrls);
   }
 
   // 3. Bare Google Maps links without scheme (only outside already-extracted http(s) URLs)
-  const withoutExplicitUrls = cleaned.replace(/https?:\/\/[^\s<>"'،؛]+/gi, ' ');
+  const withoutExplicitUrls = cleaned.replace(/https?:\/\/[^\s<>"'،؛؟»”’]+/gi, ' ');
   BARE_MAPS_URL_RX.lastIndex = 0;
   let bareMatch: RegExpExecArray | null = BARE_MAPS_URL_RX.exec(withoutExplicitUrls);
   while (bareMatch) {
@@ -549,5 +579,6 @@ export function normalizeGoogleMapsUrl(raw: string): string | null {
 export function isValidGoogleMapsUrl(raw: string): boolean {
   return normalizeGoogleMapsUrl(raw) !== null;
 }
+
 
 

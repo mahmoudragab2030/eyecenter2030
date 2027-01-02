@@ -246,9 +246,7 @@ export const HrMobileAdminPanel: React.FC<HrMobileAdminPanelProps> = ({
 
   const handleCoordsPasteChange = (val: string) => {
     setCoordsPasteInput(val);
-    if (normalizeGoogleMapsUrl(val) || parseWorkplaceCoordsInput(val)) {
-      applyLocationInput(val, { silentError: true });
-    }
+    if (locationErrorMsg) setLocationErrorMsg('');
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -625,10 +623,11 @@ export const HrMobileAdminPanel: React.FC<HrMobileAdminPanelProps> = ({
                 value={coordsPasteInput}
                 onChange={(e) => handleCoordsPasteChange(e.target.value)}
                 onPaste={(e) => {
-                  const pasted = e.clipboardData?.getData('text') || '';
+                  const pasted =
+                    e.clipboardData?.getData('text/plain') || e.clipboardData?.getData('text') || '';
                   if (pasted && (normalizeGoogleMapsUrl(pasted) || parseWorkplaceCoordsInput(pasted))) {
                     e.preventDefault();
-                    handleCoordsPasteChange(pasted);
+                    applyLocationInput(pasted, { silentError: true });
                   }
                 }}
                 placeholder="الصق رابط Google Maps مباشرة أو الإحداثيات (مثال: 30.0444, 31.2357)"
