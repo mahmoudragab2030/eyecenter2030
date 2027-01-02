@@ -224,6 +224,12 @@ export const HR_PERMISSIONS: { id: string; label: string; group: string }[] = [
   { id: 'hr_view_reports', label: 'عرض تقارير وإحصائيات الموارد البشرية', group: 'الموارد البشرية (HR)' },
   { id: 'hr_export_reports', label: 'تصدير وطباعة تقارير الموارد البشرية', group: 'الموارد البشرية (HR)' },
   { id: 'hr_manage_settings', label: 'إدارة إعدادات وسياسات الموارد البشرية', group: 'الموارد البشرية (HR)' },
+  { id: 'hr_mobile_attendance', label: 'تسجيل الحضور والانصراف بالهاتف الذكي (WebAuthn + GPS)', group: 'الموارد البشرية (HR)' },
+  { id: 'hr_self_service_portal', label: 'الوصول إلى بوابة الموظف الشخصية (الحضور والطلبات ومفردات الراتب)', group: 'الموارد البشرية (HR)' },
+  { id: 'hr_manage_mobile_devices', label: 'اعتماد واستبدال وإيقاف أجهزة الموظفين ومفاتيح Passkey', group: 'الموارد البشرية (HR)' },
+  { id: 'hr_monitor_live_attendance', label: 'مراقبة الحضور اللحظي وسجل محاولات الهاتف', group: 'الموارد البشرية (HR)' },
+  { id: 'hr_manage_location_settings', label: 'إدارة إعدادات موقع العمل الجغرافي (GPS) وسياسة الاحتفاظ بالبيانات', group: 'الموارد البشرية (HR)' },
+  { id: 'hr_manage_attendance_requests', label: 'مراجعة واعتماد طلبات الإجازات والسلف وتصحيح الحضور', group: 'الموارد البشرية (HR)' },
 ];
 
 export const DASHBOARD_PERMISSIONS: { id: string; label: string; group?: string }[] = [

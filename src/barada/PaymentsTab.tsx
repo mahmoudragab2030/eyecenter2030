@@ -41,6 +41,8 @@ interface Payment {
   refunded_amount?: number | null;
   account_id?: string | null;
   branch_id?: string | null;
+  isBillingPending?: boolean;
+  bookingSource?: 'website' | 'staff' | 'admin';
 }
 
 interface PaymentNotification {
@@ -95,6 +97,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
   onSyncedPayment,
 }) => {
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [billingPendingRows, setBillingPendingRows] = useState<Payment[]>([]);
   const [notifications, setNotifications] = useState<PaymentNotification[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -135,7 +138,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
   const [searchPhone, setSearchPhone] = useState('');
   const [searchTransactionId, setSearchTransactionId] = useState('');
   const [filterPaymentType, setFilterPaymentType] = useState('');
-  const [filterStatus, setFilterStatus] = useState('paid'); // Default to showing paid only
+  const [filterStatus, setFilterStatus] = useState(''); // Show confirmed and pending (auto-routed bookings) together by default
   const [dateFrom] = useState('');
   const [dateTo] = useState('');
 
@@ -153,7 +156,6 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
         throw fetchError;
       }
 
-      // Type assertion since the DB types might not be generated yet
       const list = (data as unknown as Payment[]) || [];
       setPayments(list);
 
@@ -172,6 +174,52 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
       } else {
         setCancelledBookingIds(new Set());
         setBookingBranchMap(new Map());
+      }
+
+      // Sync & include unpaid/partial confirmed bookings (e.g. staff bookings routed automatically to Payments)
+      try {
+        await syncBookingsToPatientBilling();
+        const records = await loadPatientBillingRecords();
+        const existingPendingBookingIds = new Set(
+          list
+            .filter(p => p.status === 'pending' && isBookingUuid(p.booking_id))
+            .map(p => String(p.booking_id)),
+        );
+        const derivedPending: Payment[] = records
+          .filter(
+            r =>
+              r.bookingStatus !== 'cancelled' &&
+              r.remainingBalance > 0 &&
+              (r.financialStatus === 'غير مدفوع' || r.financialStatus === 'مدفوع جزئيًا') &&
+              !existingPendingBookingIds.has(r.bookingId),
+          )
+          .map(r => {
+            const isStaff = r.bookingSource === 'staff' || r.bookingSource === 'admin';
+            return {
+              id: `billing-pending-${r.bookingId}`,
+              patient_name: r.patientName,
+              patient_phone: r.patientPhone || null,
+              amount: r.remainingBalance,
+              transaction_id: `${isStaff ? 'STF' : 'BKG'}-${r.bookingId.slice(0, 8).toUpperCase()}`,
+              payment_type: 'other',
+              payment_type_detail: isStaff
+                ? `حجز موظف - بانتظار التحصيل${r.serviceName ? ` (${r.serviceName})` : ''}`
+                : `بانتظار التحصيل${r.serviceName ? ` (${r.serviceName})` : ''}`,
+              status: 'pending',
+              booking_id: r.bookingId,
+              matched_at: null,
+              notes: `${r.doctorName ? `د. ${r.doctorName}` : ''}${r.appointmentDate ? ` • ${r.appointmentDate}` : ''}`.trim() || null,
+              created_at: r.bookingCreatedAt || r.createdAt || new Date().toISOString(),
+              updated_at: r.updatedAt || new Date().toISOString(),
+              branch_id: r.branchId || null,
+              is_partial: r.paidAmount > 0,
+              isBillingPending: true,
+              bookingSource: r.bookingSource,
+            };
+          });
+        setBillingPendingRows(derivedPending);
+      } catch {
+        setBillingPendingRows([]);
       }
     } catch (err) {
       console.error('Failed to fetch payments:', err);
@@ -257,7 +305,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
     }
   };
 
-  const openCollectModal = async () => {
+  const openCollectModal = async (preselectBookingId?: string) => {
     if (!canCollectBookingPayment) {
       toast.error('ليست لديك صلاحية تأكيد أو تحصيل المدفوعات');
       return;
@@ -296,13 +344,15 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
       if (mappedAccs[0] && !collectAccountId) {
         setCollectAccountId(mappedAccs[0].id);
       }
-      if (unpaidOrPartial[0]) {
-        const first = unpaidOrPartial[0];
-        setSelectedBookingId(first.bookingId);
+      const targetRecord =
+        (preselectBookingId ? unpaidOrPartial.find(r => r.bookingId === preselectBookingId) : undefined) ||
+        unpaidOrPartial[0];
+      if (targetRecord) {
+        setSelectedBookingId(targetRecord.bookingId);
         setCollectAmount(
           canConfirmFull
-            ? String(first.remainingBalance)
-            : String(Math.max(Math.round((first.remainingBalance / 2) * 100) / 100, 1)),
+            ? String(targetRecord.remainingBalance)
+            : String(Math.max(Math.round((targetRecord.remainingBalance / 2) * 100) / 100, 1)),
         );
       } else {
         setSelectedBookingId('');
@@ -396,15 +446,33 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
       .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
         void fetchPayments();
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, () => {
+        void fetchPayments();
+      })
       .subscribe();
 
+    const onRealtimeRefresh = () => {
+      void fetchPayments();
+      void fetchNotifications();
+    };
+    window.addEventListener('barada-realtime-refresh', onRealtimeRefresh);
+
     return () => {
+      window.removeEventListener('barada-realtime-refresh', onRealtimeRefresh);
       supabase.removeChannel(channel);
     };
   }, []);
 
+  const allPaymentRows = useMemo(
+    () =>
+      [...billingPendingRows, ...payments].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+      ),
+    [billingPendingRows, payments],
+  );
+
   // Filter payments based on search criteria
-  const filteredPayments = payments.filter(p => {
+  const filteredPayments = allPaymentRows.filter(p => {
     let matches = true;
     
     if (searchName) {
@@ -425,6 +493,11 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
     
     if (filterStatus) {
       matches = matches && p.status === filterStatus;
+    }
+    
+    if (selectedBranchId && selectedBranchId !== 'all') {
+      const rowBranch = p.branch_id || (p.booking_id ? bookingBranchMap.get(p.booking_id) : undefined);
+      if (rowBranch) matches = matches && rowBranch === selectedBranchId;
     }
     
     return matches;
@@ -545,7 +618,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
             {canCollectBookingPayment && (
               <button
                 type="button"
-                onClick={openCollectModal}
+                onClick={() => void openCollectModal()}
                 className="bg-[#087F8C] text-white px-4 py-2.5 rounded-xl font-black text-xs hover:bg-[#066D78] flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Plus size={16} /> تأكيد / تحصيل سداد حجز
@@ -662,7 +735,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
               <span className="text-xs font-bold">قيد الانتظار</span>
             </div>
             <p className="text-2xl font-black text-amber-700 fv-num">
-              {payments.filter(p => p.status === 'pending').length}
+              {allPaymentRows.filter(p => p.status === 'pending').length}
             </p>
           </div>
           <div className="bg-[#F5FAFC] p-4 rounded-2xl border border-[#DFEAF0]">
@@ -712,7 +785,7 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
                     <th className="p-3.5">المبلغ</th>
                     <th className="p-3.5">الحالة</th>
                     <th className="p-3.5">التاريخ</th>
-                    {isAdmin && <th className="p-3.5"></th>}
+                    {(isAdmin || canCollectBookingPayment) && <th className="p-3.5"></th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFEAF0]/70">
@@ -773,17 +846,31 @@ export const PaymentsTab: React.FC<PaymentsTabProps> = ({
                           {new Date(payment.created_at).toLocaleTimeString('ar-EG')}
                         </div>
                       </td>
-                      {isAdmin && (
+                      {(isAdmin || canCollectBookingPayment) && (
                         <td className="p-3.5">
-                          <button
-                            type="button"
-                            onClick={() => requestDeletePayment(payment)}
-                            disabled={deletingId === payment.id}
-                            className="p-2 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] rounded-lg hover:bg-red-600 hover:text-white hover:border-red-600 transition-all disabled:opacity-60 cursor-pointer"
-                            title="حذف العملية نهائياً"
-                          >
-                            <Trash2 size={16} />
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            {payment.isBillingPending && canCollectBookingPayment && payment.booking_id && (
+                              <button
+                                type="button"
+                                onClick={() => void openCollectModal(payment.booking_id!)}
+                                className="px-3 py-1.5 bg-[#087F8C] text-white rounded-lg text-xs font-bold hover:bg-[#066D78] transition-colors cursor-pointer shrink-0"
+                                title="تحصيل وتأكيد سداد الحجز"
+                              >
+                                تحصيل
+                              </button>
+                            )}
+                            {isAdmin && !payment.isBillingPending && (
+                              <button
+                                type="button"
+                                onClick={() => requestDeletePayment(payment)}
+                                disabled={deletingId === payment.id}
+                                className="p-2 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] rounded-lg hover:bg-red-600 hover:text-white hover:border-red-600 transition-all disabled:opacity-60 cursor-pointer"
+                                title="حذف العملية نهائياً"
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
                     </tr>

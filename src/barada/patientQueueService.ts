@@ -2,6 +2,10 @@ import { supabase } from '@/integrations/supabase/client';
 import { cairoTodayStr } from './dateUtils';
 import { parseFlexibleTimeToMinutes } from './clinicLocations';
 import {
+  isPreviewMockBridgeEnabled,
+  pullQueueDisplayBridgeSnapshot,
+} from './queueDisplayBridge';
+import {
   calculatePatientAge,
   formatPatientFullAddress,
   getPatientsDemographicsByIds,
@@ -100,12 +104,15 @@ export function buildTurnAnnouncementKey(item?: PublicQueueDisplayItem | null): 
   return `${item.queueNumber}:${item.calledAt || ''}:${item.callCount || 0}`;
 }
 
-/** Privacy-safe Arabic announcement text — NEVER contains patient name or personal/medical data. */
+/** Arabic announcement text including patient name when displayed on screen. */
 export function buildArabicTurnAnnouncementText(
   item: PublicQueueDisplayItem,
   showRoom = true,
 ): string {
-  const base = `الدور رقم ${item.queueNumber}`;
+  const cleanName = item.patientName?.trim();
+  const base = cleanName
+    ? `الدور رقم ${item.queueNumber}، ${cleanName}`
+    : `الدور رقم ${item.queueNumber}`;
   if (showRoom && item.roomLabel?.trim()) {
     return `${base}، يرجى التوجه إلى ${item.roomLabel.trim()}`;
   }
@@ -2083,10 +2090,19 @@ export async function fetchPublicQueueDisplay(options?: {
   const safeLimit = clampInt(options?.limit, 8, 1, 50);
   const safeOffset = Math.max(Math.floor(Number(options?.offset || 0)), 0);
 
-  const { data, error } = await supabase.rpc('get_public_queue_display' as any, {
+  const rpcParams: Record<string, unknown> = {
     _limit: safeLimit,
     _offset: safeOffset,
-  });
+  };
+  if (isPreviewMockBridgeEnabled()) {
+    const { snapshot } = await pullQueueDisplayBridgeSnapshot();
+    if (snapshot) {
+      if (snapshot.entries.length > 0) rpcParams._bridge_entries = snapshot.entries;
+      if (snapshot.settings) rpcParams._bridge_settings = snapshot.settings;
+    }
+  }
+
+  const { data, error } = await supabase.rpc('get_public_queue_display' as any, rpcParams);
 
   if (error) {
     throw new Error(error.message || 'تعذر تحميل بيانات شاشة الانتظار العامة');

@@ -71,6 +71,7 @@ import {
   updateQueuePrimaryStatus,
   updateQueueStageStatus,
 } from './patientQueueService';
+import { pushQueueDisplayBridgeSnapshot } from './queueDisplayBridge';
 import {
   IN_EXAM_STAGES,
   JOURNEY_STAGE_BADGES,
@@ -330,6 +331,18 @@ export const PatientQueueHub: React.FC<PatientQueueHubProps> = ({
   useEffect(() => {
     void fetchQueueData(true, false);
   }, [fetchQueueData]);
+
+  // Mirror current queue list & settings to preview bridge so top-level /queue-display
+  // tabs stay in sync even when browser storage is partitioned across iframe and tab.
+  useEffect(() => {
+    if (loading) return;
+    if (rawEntries.length === 0 && queueDate !== todayStr) return;
+    pushQueueDisplayBridgeSnapshot({
+      entries: rawEntries as unknown as Array<Record<string, unknown>>,
+      settings: settings as unknown as Record<string, unknown>,
+      scopedDate: queueDate,
+    });
+  }, [loading, rawEntries, settings, queueDate, todayStr]);
 
   const fetchReportsData = useCallback(async () => {
     if (!canViewReports) return;

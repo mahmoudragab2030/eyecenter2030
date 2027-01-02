@@ -67,6 +67,7 @@ import { canAccessSection, canLookupOperationPatientDemographics, firstAccessibl
 import { AccountingHub } from './AccountingHub';
 import { PatientManagementModal } from './PatientManagementModal';
 import { StaffBookingModal, type StaffBookingSubmitPayload } from './StaffBookingModal';
+import { syncBookingsToPatientBilling } from './patientBillingService';
 import { isClosedWorkingHoursText, workingHoursToWeeklySchedule } from './bookingValidation';
 import { ensureClinicErpSchemaReady, findDuplicatePatient, listPatients, recordClinicAudit, type PatientRecord } from './patientsService';
 import {
@@ -795,6 +796,8 @@ const BookingModal = ({
     // Track if initial values have been set to prevent reset during typing
     const hasInitialized = useRef(false);
     const skipNextTimeResetRef = useRef(false);
+    const paymentInlineRef = useRef<HTMLDivElement | null>(null);
+    const prevFormCompleteRef = useRef(false);
     
     // Real-time doctor data state
     const [realtimeDoctors, setRealtimeDoctors] = useState<Doctor[]>(doctors);
@@ -1114,6 +1117,56 @@ const BookingModal = ({
 
     const availableSlots = getAvailableSlots();
 
+    const isCashBookingFormComplete = React.useMemo(() => {
+        if (initialData || bookingType !== 'cash') return false;
+        if (!selectedDoctorId || selectedDoctorId === 0 || !currentSelectedDoctor) return false;
+        const trimmedName = name.trim();
+        const nameParts = trimmedName.split(/\s+/).filter(Boolean);
+        if (nameParts.length < 4 || trimmedName.length < 2 || trimmedName.length > 100) return false;
+        if (!/^[\p{L}\s\-']+$/u.test(trimmedName)) return false;
+        const egyptianPhoneRegex = /^01[0-9]{9}$/;
+        if (!egyptianPhoneRegex.test(phone)) return false;
+        if (phone2.trim() !== '' && !egyptianPhoneRegex.test(phone2)) return false;
+        const ageNum = parseInt(age, 10);
+        if (!age || isNaN(ageNum) || ageNum < 1 || ageNum > 120) return false;
+        if (!governorate || !center.trim()) return false;
+        if (!service || !date || !time) return false;
+        if (date < todayStr) return false;
+        if (date === todayStr && !canEditSameDay) return false;
+        if (!availableSlots.some(s => s.trim() === time.trim())) return false;
+        return true;
+    }, [
+        initialData,
+        bookingType,
+        selectedDoctorId,
+        currentSelectedDoctor,
+        name,
+        phone,
+        phone2,
+        age,
+        governorate,
+        center,
+        service,
+        date,
+        time,
+        todayStr,
+        canEditSameDay,
+        availableSlots,
+    ]);
+
+    useEffect(() => {
+        if (!isOpen || step !== 1) {
+            prevFormCompleteRef.current = false;
+            return;
+        }
+        if (isCashBookingFormComplete && !prevFormCompleteRef.current) {
+            window.setTimeout(() => {
+                paymentInlineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }, 80);
+        }
+        prevFormCompleteRef.current = isCashBookingFormComplete;
+    }, [isOpen, step, isCashBookingFormComplete]);
+
     // Clear stale expired time when editing/booking same-day appointments as Cairo time moves forward
     useEffect(() => {
         if (!isOpen || !hasInitialized.current || !canEditSameDay || date !== todayStr || !time) return;
@@ -1242,19 +1295,16 @@ const BookingModal = ({
         return true;
     };
 
-    const handleNextStep = (e: React.FormEvent) => {
-        e.preventDefault();
-        
+    const validateBookingFormStep = (): boolean => {
         // === التحقق من اختيار الطبيب ===
         if (!selectedDoctorId || selectedDoctorId === 0) {
             alert('عذراً، يجب اختيار الطبيب أولاً.');
-            return;
+            return false;
         }
         
-        // === التحقق من أن الطبيب لديه أيام عمل محددة ===
         if (!currentSelectedDoctor || ((!currentSelectedDoctor.availableDates || currentSelectedDoctor.availableDates.length === 0) && !(canEditSameDay && date === initialData?.date))) {
             alert('عذراً، لا يمكن الحجز مع هذا الطبيب حالياً لأنه لا توجد له أيام عمل محددة في النظام. يرجى اختيار طبيب آخر أو التواصل مع الإدارة.');
-            return;
+            return false;
         }
 
         // === التحقق من الاسم الرباعي ===
@@ -1264,86 +1314,82 @@ const BookingModal = ({
         // Check minimum 4 words
         if (nameParts.length < 4) {
             alert('عذراً، يجب إدخال الاسم الرباعي كاملاً (4 كلمات على الأقل).');
-            return;
+            return false;
         }
         
         // Check name length limits (2-100 characters)
         if (trimmedName.length < 2 || trimmedName.length > 100) {
             alert('عذراً، يجب أن يكون الاسم بين 2 و 100 حرف.');
-            return;
+            return false;
         }
         
         // Check for valid characters in name (Arabic, English letters, spaces, hyphens, apostrophes only)
         const nameCharRegex = /^[\p{L}\s\-']+$/u;
         if (!nameCharRegex.test(trimmedName)) {
             alert('عذراً، الاسم يجب أن يحتوي على حروف فقط بدون أرقام أو رموز خاصة.');
-            return;
+            return false;
         }
 
         // === التحقق من رقم الهاتف (11 رقم بصيغة مصرية 01XXXXXXXXX) ===
         const egyptianPhoneRegex = /^01[0-9]{9}$/;
         if (!egyptianPhoneRegex.test(phone)) {
             alert('عذراً، يجب أن يكون رقم الهاتف الأساسي 11 رقماً ويبدأ بـ 01 (مثال: 01012345678).');
-            return;
+            return false;
         }
         if (phone2 && phone2.trim() !== '' && !egyptianPhoneRegex.test(phone2)) {
             alert('عذراً، يجب أن يكون رقم الهاتف الثاني 11 رقماً ويبدأ بـ 01 (مثال: 01012345678).');
-            return;
+            return false;
         }
 
         // === التحقق من السن ===
         const ageNum = parseInt(age, 10);
         if (!age || isNaN(ageNum) || ageNum < 1 || ageNum > 120) {
             alert('عذراً، يجب إدخال السن (رقم بين 1 و 120).');
-            return;
+            return false;
         }
 
         // === التحقق من المحافظة والمركز ===
         if (!governorate) {
             alert('عذراً، يجب اختيار المحافظة.');
-            return;
+            return false;
         }
         if (!center.trim()) {
             alert('عذراً، يجب إدخال المركز / المدينة.');
-            return;
+            return false;
         }
-
-        // Compose address from governorate + center
-        const composedAddress = `${governorate} - ${center.trim()}`;
-
 
         if (!name || !phone || !date || !time) {
             alert('يرجى ملء جميع الحقول المطلوبة واختيار موعد متاح');
-            return;
+            return false;
         }
         
         // === التحقق من أن التاريخ ليس في الماضي أو منتهي ===
         if (date < todayStr) {
             alert('عذراً، لا يمكن الحجز في تاريخ منتهي أو ماضٍ. يرجى اختيار تاريخ صالح.');
-            return;
+            return false;
         }
         
         // === منع الحجز في نفس اليوم ===
         if (date === todayStr && !canEditSameDay) {
             alert('عذراً، لا يمكن الحجز في نفس يوم اليوم. يرجى اختيار تاريخ بدءاً من الغد.');
-            return;
+            return false;
         }
         
         // === التحقق من أن التاريخ المختار من ضمن أيام عمل الطبيب المحددة فقط ===
         if (dayFullOnServer || isDayFull(bookings, currentSelectedDoctor.id, date, currentSelectedDoctor.maxPatients, initialData ? initialData.id : undefined)) {
             alert('عذراً، اكتمل الحد الأقصى لعدد المرضى لهذا الطبيب في هذا اليوم. يرجى اختيار يوم آخر.');
-            return;
+            return false;
         }
         const effectiveDoctorDates = currentSelectedDoctor.availableDates || [];
         if (!effectiveDoctorDates.includes(date) && !(canEditSameDay && date === initialData?.date)) {
             alert('عذراً، الطبيب غير متاح في هذا اليوم. يرجى اختيار يوم من أيام عمل الطبيب المتاحة فقط.');
-            return;
+            return false;
         }
 
         // === التحقق من الاستثناءات ومواعيد عمل المركز والخدمة ===
         if (hasConfiguredLocations && activeLocations.length === 0) {
             alert('عذراً، المركز غير متاح للحجز حالياً.');
-            return;
+            return false;
         }
         const checkDay = resolveEffectiveShifts({
             location: currentSelectedLocation,
@@ -1355,11 +1401,11 @@ const BookingModal = ({
         });
         if (checkDay.isClosed) {
             alert(checkDay.reason || 'عذراً، لا تتوفر مواعيد حجز في هذا اليوم.');
-            return;
+            return false;
         }
         if (time && !checkDay.slots.some(s => s.trim() === time.trim())) {
             alert('عذراً، الوقت المختار خارج ساعات العمل أو مواعيد إتاحة هذه الخدمة.');
-            return;
+            return false;
         }
 
         const isSameEditedBooking = (b: Booking) =>
@@ -1379,11 +1425,11 @@ const BookingModal = ({
             );
         if (isExactSlotBooked) {
             alert('عذراً، هذا الموعد محجوز بالفعل، يرجى اختيار موعد آخر.');
-            return;
+            return false;
         }
         if (canEditSameDay && date === todayStr && !availableSlots.includes(time)) {
             alert('عذراً، هذا الموعد لم يعد متاحاً حالياً. يرجى اختيار موعد متاح متزامن مع الوقت الحالي.');
-            return;
+            return false;
         }
 
         const normalizedName = name.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -1394,7 +1440,7 @@ const BookingModal = ({
         );
         if (existingPatientBooking) {
             alert('عذراً، يوجد حجز مسجل مسبقاً بنفس هذا الاسم. لا يمكن تكرار الاسم لتجنب الازدواجية.');
-            return;
+            return false;
         }
 
         // === التحقق من إمكانية حجز المتابعة وعدد المتابعات ===
@@ -1409,7 +1455,7 @@ const BookingModal = ({
                 } else {
                     alert('عذراً، لا يمكن حجز متابعة عملية لأن المريض لم يسبق له إجراء عملية لدى هذا الطبيب.');
                 }
-                return;
+                return false;
             }
 
             // === التحقق من عدد المتابعات المسموح بها ===
@@ -1427,7 +1473,7 @@ const BookingModal = ({
                 const maxExamFollowUps = currentSelectedDoctor.followUpExamCount || 0;
                 if (examFollowUpsCount >= maxExamFollowUps) {
                     alert(`عذراً، تم الوصول إلى الحد الأقصى لمتابعات الكشف (${maxExamFollowUps}) لهذا المريض مع هذا الطبيب.`);
-                    return;
+                    return false;
                 }
             }
 
@@ -1438,7 +1484,7 @@ const BookingModal = ({
                 const maxSurgeryFollowUps = currentSelectedDoctor.followUpSurgeryCount || 0;
                 if (surgeryFollowUpsCount >= maxSurgeryFollowUps) {
                     alert(`عذراً، تم الوصول إلى الحد الأقصى لمتابعات العمليات (${maxSurgeryFollowUps}) لهذا المريض مع هذا الطبيب.`);
-                    return;
+                    return false;
                 }
             }
         }
@@ -1453,8 +1499,29 @@ const BookingModal = ({
         );
         if (isDuplicateSameDay) {
             alert('عذراً، يوجد حجز مسبق بهذا الاسم لدى الطبيب في نفس اليوم.');
-            return;
+            return false;
         }
+
+        return true;
+    };
+
+    const handleInlinePaymentSelect = (method: 'cash' | 'instapay' | 'wallet' | 'paymob') => {
+        if (!validateBookingFormStep()) return;
+        setSelectedPaymentMethod(method);
+        if (method === 'cash' || method === 'paymob') {
+            handleFinalConfirm(method);
+        } else {
+            setStep(3);
+        }
+    };
+
+    const handleNextStep = (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!validateBookingFormStep()) return;
+
+        const trimmedName = name.trim();
+        const ageNum = parseInt(age, 10);
+        const composedAddress = `${governorate} - ${center.trim()}`;
 
         // --- When editing an existing booking, save directly without resetting payment status or bouncing to Step 2 ---
         if (initialData) {
@@ -1830,10 +1897,89 @@ const BookingModal = ({
                 <label className={modalLabelClass}>ملاحظات (اختياري)</label>
                 <textarea value={bookingNotes} onChange={e => setBookingNotes(e.target.value)} rows={2} maxLength={500} className={`${modalFieldClass} resize-none`} placeholder="أي ملاحظات إضافية..." />
             </div>
-            <button type="submit" className={`w-full ${initialData ? 'bg-amber-600 hover:bg-amber-700 shadow-lg shadow-amber-500/20 text-white' : 'fv-btn-primary'} font-black py-4 rounded-xl transition-all flex items-center justify-center gap-3 mt-4`}>
-                {initialData ? <Edit2 size={20} /> : <CheckCircle size={20} />}
-                {initialData ? 'تحديث البيانات' : (bookingType === 'contract' && contractingId ? 'تأكيد حجز التعاقد' : 'متابعة لاختيار الدفع')}
-            </button>
+            {isCashBookingFormComplete ? (
+                <div ref={paymentInlineRef} className="space-y-3.5 pt-4 border-t border-[#DFEAF0] animate-in fade-in slide-in-from-bottom-2 duration-300">
+                    <div className="text-center">
+                        <h3 className="text-lg font-black text-[#172B3A]">طريقة الدفع</h3>
+                        <p className="text-[#718394] text-xs mt-1 font-medium">اختر الطريقة المناسبة لتأكيد حجزك</p>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3">
+                        {(() => {
+                          const branchMethods = filterPaymentMethodsForBranch(settings.paymentMethods, currentSelectedLocation?.id);
+                          const opts = paymentOptionsFor(branchMethods);
+                          return (
+                            <>
+                            {opts.cash && (
+                            <button
+                                type="button"
+                                onClick={() => handleInlinePaymentSelect('cash')}
+                                className="p-4 rounded-2xl border border-[#DFEAF0] hover:border-[#087F8C] hover:bg-[#F5FAFC] transition-all flex items-center gap-4 group text-right"
+                            >
+                                <div className="w-12 h-12 bg-emerald-50 text-emerald-600 rounded-xl flex items-center justify-center border border-emerald-200 group-hover:scale-105 transition-transform">
+                                    <Banknote size={24} />
+                                </div>
+                                <div>
+                                    <h4 className="font-bold text-[#172B3A]">الدفع نقداً في المركز</h4>
+                                    <p className="text-xs text-[#718394]">الدفع عند الحضور للكشف</p>
+                                </div>
+                            </button>
+                            )}
+                            {opts.instapay && (
+                            <button
+                                type="button"
+                                onClick={() => handleInlinePaymentSelect('instapay')}
+                                className="p-4 rounded-2xl border border-[#DFEAF0] hover:border-[#1769AA] hover:bg-[#F5FAFC] transition-all flex items-center gap-4 group text-right"
+                            >
+                                <div className="w-12 h-12 bg-purple-50 text-purple-600 rounded-xl flex items-center justify-center border border-purple-200 group-hover:scale-105 transition-transform">
+                                    <CreditCard size={24} />
+                                </div>
+                                <div>
+                                    <h4 className="font-bold text-[#172B3A]">انستا باي (InstaPay)</h4>
+                                    <p className="text-xs text-[#718394]">تحويل لحظي آمن</p>
+                                </div>
+                            </button>
+                            )}
+                            {opts.wallet && (
+                            <button
+                                type="button"
+                                onClick={() => handleInlinePaymentSelect('wallet')}
+                                className="p-4 rounded-2xl border border-[#DFEAF0] hover:border-[#087F8C] hover:bg-[#F5FAFC] transition-all flex items-center gap-4 group text-right"
+                            >
+                                <div className="w-12 h-12 bg-amber-50 text-amber-600 rounded-xl flex items-center justify-center border border-amber-200 group-hover:scale-105 transition-transform">
+                                    <Wallet size={24} />
+                                </div>
+                                <div>
+                                    <h4 className="font-bold text-[#172B3A]">محافظ الهاتف (Wallet)</h4>
+                                    <p className="text-xs text-[#718394]">فودافون كاش، اتصالات، أورانج</p>
+                                </div>
+                            </button>
+                            )}
+                            </>
+                          );
+                        })()}
+                        {paymobEnabled && !initialData && (
+                        <button
+                            type="button"
+                            onClick={() => handleInlinePaymentSelect('paymob')}
+                            className="p-4 rounded-2xl border border-[#DFEAF0] hover:border-[#1769AA] hover:bg-[#F5FAFC] transition-all flex items-center gap-4 group text-right"
+                        >
+                            <div className="w-12 h-12 bg-[#087F8C]/10 text-[#087F8C] rounded-xl flex items-center justify-center border border-[#087F8C]/20 group-hover:scale-105 transition-transform">
+                                <CreditCard size={24} />
+                            </div>
+                            <div>
+                                <h4 className="font-bold text-[#172B3A]">الدفع أونلاين (بطاقة / محفظة إلكترونية)</h4>
+                                <p className="text-xs text-[#718394]">ادفع الآن ويتم تأكيد الحجز تلقائياً</p>
+                            </div>
+                        </button>
+                        )}
+                    </div>
+                </div>
+            ) : (
+                <button type="submit" className={`w-full ${initialData ? 'bg-amber-600 hover:bg-amber-700 shadow-lg shadow-amber-500/20 text-white' : 'fv-btn-primary'} font-black py-4 rounded-xl transition-all flex items-center justify-center gap-3 mt-4`}>
+                    {initialData ? <Edit2 size={20} /> : <CheckCircle size={20} />}
+                    {initialData ? 'تحديث البيانات' : (bookingType === 'contract' && contractingId ? 'تأكيد حجز التعاقد' : 'متابعة لاختيار الدفع')}
+                </button>
+            )}
         </form>
         );
     };
@@ -6808,7 +6954,8 @@ const handleNavigate = (sectionId: string) => {
         locationCity: payload.locationCity,
       },
     ]);
-    addNotification('حجز موظف جديد', `تم تسجيل حجز للمريض ${payload.patientName}`, 'success');
+    addNotification('حجز موظف جديد', `تم تسجيل حجز للمريض ${payload.patientName} وترحيله تلقائياً إلى المدفوعات`, 'success');
+    await syncBookingsToPatientBilling().catch(() => undefined);
     await refreshData();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('barada-realtime-refresh'));
@@ -7454,7 +7601,7 @@ const handleNavigate = (sectionId: string) => {
         locations={publicLocations}
         scheduleExceptions={publicScheduleExceptions}
         doctorBranchAssignments={publicDoctorBranchAssignments}
-        allowSameDay={Boolean(currentUser)}
+        allowSameDay={Boolean(currentUser && editingBooking)}
       />
 
       <InstapaySubmittedDialog result={instapayResult} onClose={() => setInstapayResult(null)} />

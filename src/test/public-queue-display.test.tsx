@@ -6,6 +6,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { cairoTodayStr } from '@/barada/dateUtils';
 import { savePatientRecord } from '@/barada/patientsService';
 import { PublicQueueDisplay } from '@/barada/PublicQueueDisplay';
+import { sanitizeEntryForBridge } from '@/barada/queueDisplayBridge';
 import {
   buildArabicTurnAnnouncementText,
   buildTurnAnnouncementKey,
@@ -374,6 +375,15 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
     expect(text).toContain('42');
     expect(text).toContain('عيادة 2');
     expect(buildArabicTurnAnnouncementText(item, false)).toBe('الدور رقم 42، يرجى التوجه للاستقبال');
+
+    const withName = buildArabicTurnAnnouncementText(
+      { ...item, patientName: 'محمد أحمد علي' },
+      true,
+    );
+    expect(withName).toBe('الدور رقم 42، محمد أحمد علي، يرجى التوجه إلى عيادة 2');
+    expect(buildArabicTurnAnnouncementText({ ...item, patientName: 'محمد أحمد علي' }, false)).toBe(
+      'الدور رقم 42، محمد أحمد علي، يرجى التوجه للاستقبال',
+    );
   });
 
   it('computes expanded statistics including exam duration, stage breakdown, peak hours, and period comparison', async () => {
@@ -649,5 +659,53 @@ describe('Enhanced Patient Queue & Standalone /queue-display', () => {
       expect(document.body.textContent).toContain(`#${added.queueNumber}`);
     });
     expect(document.body.textContent).not.toContain('01044332211');
+  });
+
+  it('strips sensitive fields in preview bridge and displays bridged entries even when tab localStorage is empty', async () => {
+    const today = cairoTodayStr();
+    const cleaned = sanitizeEntryForBridge({
+      id: 'bridge-test-1',
+      queue_date: today,
+      queue_number: 77,
+      call_order: 77,
+      patient_name: 'محمود أحمد عبر الجسر',
+      patient_phone: '01099991111',
+      patient_code: 'PAT-999',
+      booking_id: 'bk-secret-1',
+      clinical_prep_note: 'قطرة توسيع',
+      doctor_name: 'د. أحمد برادة',
+      room_label: 'عيادة 1',
+      primary_status: 'وصل المريض',
+      current_stage: 'في انتظار الطبيب',
+      priority_level: 'normal',
+      is_called: false,
+    });
+    expect(cleaned).not.toBeNull();
+    const cleanedJson = JSON.stringify(cleaned);
+    expect(cleanedJson).toContain('محمود أحمد عبر الجسر');
+    expect(cleanedJson).not.toContain('01099991111');
+    expect(cleanedJson).not.toContain('PAT-999');
+    expect(cleanedJson).not.toContain('bk-secret-1');
+    expect(cleanedJson).not.toContain('قطرة توسيع');
+
+    // Simulate top-level /queue-display tab with completely empty local DB
+    const { data, error } = await supabase.rpc('get_public_queue_display' as any, {
+      _limit: 8,
+      _offset: 0,
+      _bridge_entries: [cleaned],
+      _bridge_settings: {
+        display_enabled: true,
+        display_show_doctor: true,
+        display_show_room: true,
+        display_show_stage: true,
+        doctor_rooms: { 'د. أحمد برادة': 'عيادة 1' },
+      },
+    });
+    expect(error).toBeNull();
+    const payload = data as any;
+    expect(payload.stats.waiting_count).toBe(1);
+    expect(payload.upcoming).toHaveLength(1);
+    expect(payload.upcoming[0].patient_name).toBe('محمود أحمد عبر الجسر');
+    expect(payload.upcoming[0].queue_number).toBe(77);
   });
 });

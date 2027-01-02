@@ -176,7 +176,6 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
   const [time, setTime] = useState<string>('');
   const [bookingType, setBookingType] = useState<'cash' | 'contract'>('cash');
   const [contractingCompanyId, setContractingCompanyId] = useState<number | undefined>(undefined);
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'instapay' | 'wallet'>('cash');
   const [bookingSource, setBookingSource] = useState<BookingSourceType>(isAdmin ? 'admin' : 'staff');
   const [assignedStaffId, setAssignedStaffId] = useState<string>(actor.userId || '');
   const [serverTakenSlots, setServerTakenSlots] = useState<string[]>([]);
@@ -277,7 +276,6 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
     setTime('');
     setBookingType('cash');
     setContractingCompanyId(undefined);
-    setPaymentMethod('cash');
     setBookingSource(isAdmin ? 'admin' : 'staff');
     setAssignedStaffId(actor.userId || '');
     setAllowOverride(false);
@@ -601,7 +599,6 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
         date,
         time,
         contractingCompanyId: bookingType === 'contract' ? contractingCompanyId : undefined,
-        paymentMethod,
         paymentStatus: 'pending',
         bookingSource: isAdmin ? bookingSource : 'staff',
         assignedStaffId: effectiveAssignedId,
@@ -984,7 +981,7 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
           </div>
 
           {/* Step 3: Staff Assignment, Source & Financial Reference */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 bg-[#F5FAFC] p-4 rounded-2xl border border-[#DFEAF0]">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-[#F5FAFC] p-4 rounded-2xl border border-[#DFEAF0]">
             <div>
               <label className="text-xs font-bold text-[#718394] mb-1 block">مصدر الحجز</label>
               {isAdmin ? (
@@ -1025,20 +1022,8 @@ export const StaffBookingModal: React.FC<StaffBookingModalProps> = ({
                 </div>
               )}
             </div>
-            <div>
-              <label className="text-xs font-bold text-[#718394] mb-1 block">وسيلة الدفع المتوقعة</label>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value as 'cash' | 'instapay' | 'wallet')}
-                className={inputClass}
-              >
-                <option value="cash">نقداً في المركز (تُحصل من المدفوعات/الحسابات)</option>
-                <option value="instapay">InstaPay (يتطلب مراجعة واعتماد)</option>
-                <option value="wallet">محفظة إلكترونية</option>
-              </select>
-            </div>
             <div className="flex flex-col justify-center px-3 py-2 bg-white border border-[#DFEAF0] rounded-xl">
-              <span className="text-[11px] font-bold text-[#718394]">المستحق المسجل (غير مدفوع حتى التأكيد)</span>
+              <span className="text-[11px] font-bold text-[#718394]">المستحق المسجل (يُرحّل تلقائياً للمدفوعات)</span>
               <span className="text-sm font-black text-[#087F8C] fv-num">{expectedFee.toLocaleString()} ج.م</span>
             </div>
           </div>

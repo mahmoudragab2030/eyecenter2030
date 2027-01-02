@@ -28,6 +28,7 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  Smartphone,
   Trash2,
   Unlock,
   Upload,
@@ -125,6 +126,9 @@ import {
   type HrSettingsRecord,
 } from './hrTypes';
 
+import { HrMobileEmployeePortal } from './HrMobileEmployeePortal';
+import { HrMobileAdminPanel } from './HrMobileAdminPanel';
+
 type HrSubTab =
   | 'employees'
   | 'attendance'
@@ -136,7 +140,9 @@ type HrSubTab =
   | 'payroll'
   | 'bonuses'
   | 'reports'
-  | 'settings';
+  | 'settings'
+  | 'mobile-portal'
+  | 'mobile-admin';
 
 export interface HrHubProps {
   currentUser: PermissionUser & { name: string };
@@ -334,6 +340,22 @@ export const HrHub: React.FC<HrHubProps> = ({
     hasHrPermission(currentUser, 'hr_export_reports');
   const canExportReports = hasHrPermission(currentUser, 'hr_export_reports');
   const canManageSettings = hasHrPermission(currentUser, 'hr_manage_settings');
+  const canUseMobilePortal =
+    hasHrPermission(currentUser, 'hr_self_service_portal') ||
+    hasHrPermission(currentUser, 'hr_mobile_attendance') ||
+    Boolean(currentUserUuid);
+  const canManageMobileDevices =
+    hasHrPermission(currentUser, 'hr_manage_mobile_devices') || canManageSettings;
+  const canMonitorLiveMobile =
+    hasHrPermission(currentUser, 'hr_monitor_live_attendance') || canManageMobileDevices || canViewAttendance;
+  const canManageLocationSettings =
+    hasHrPermission(currentUser, 'hr_manage_location_settings') || canManageSettings;
+  const canManageAttendanceRequests =
+    hasHrPermission(currentUser, 'hr_manage_attendance_requests') ||
+    hasHrPermission(currentUser, 'hr_manage_attendance') ||
+    hasHrPermission(currentUser, 'hr_manage_advances');
+  const canViewMobileAdmin =
+    canManageMobileDevices || canMonitorLiveMobile || canManageLocationSettings || canManageAttendanceRequests;
 
   const subTabs: { id: HrSubTab; label: string; visible: boolean; icon: React.ReactNode }[] = useMemo(
     () => [
@@ -348,6 +370,8 @@ export const HrHub: React.FC<HrHubProps> = ({
       { id: 'bonuses', label: 'المكافآت والحوافز', visible: canViewBonuses, icon: <Award size={15} /> },
       { id: 'reports', label: 'التقارير والإحصائيات', visible: canViewReports, icon: <BarChart3 size={15} /> },
       { id: 'settings', label: 'إعدادات الموارد البشرية', visible: canManageSettings, icon: <Settings size={15} /> },
+      { id: 'mobile-portal', label: 'الحضور بالهاتف وبوابتي', visible: canUseMobilePortal, icon: <Smartphone size={15} /> },
+      { id: 'mobile-admin', label: 'مراقبة وأجهزة الهاتف', visible: canViewMobileAdmin, icon: <Fingerprint size={15} /> },
     ],
     [
       canViewEmp,
@@ -360,6 +384,8 @@ export const HrHub: React.FC<HrHubProps> = ({
       canViewBonuses,
       canViewReports,
       canManageSettings,
+      canUseMobilePortal,
+      canViewMobileAdmin,
     ],
   );
 
@@ -5198,6 +5224,39 @@ export const HrHub: React.FC<HrHubProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {activeSubTab === 'mobile-portal' && canUseMobilePortal && (
+        <HrMobileEmployeePortal
+          currentUserUuid={currentUserUuid}
+          hrSettings={bundle.settings}
+          holidays={bundle.holidays}
+          employees={bundle.employees}
+          canLinkEmployees={canManageEmp}
+          actor={actor}
+          cardClass={cardClass}
+          inputClass={inputClass}
+          onPrintReport={onPrintReport}
+          onAttendanceChanged={() => void loadAll()}
+          onEmployeeLinked={() => void loadAll()}
+          onGoToEmployees={() => setActiveSubTab('employees')}
+        />
+      )}
+
+      {activeSubTab === 'mobile-admin' && canViewMobileAdmin && (
+        <HrMobileAdminPanel
+          employees={bundle.employees}
+          hrSettings={bundle.settings}
+          existingAttendanceRecords={bundle.attendance}
+          existingAdvances={bundle.advances}
+          actor={actor}
+          canManageDevices={canManageMobileDevices}
+          canManageLocationSettings={canManageLocationSettings}
+          canManageRequests={canManageAttendanceRequests}
+          cardClass={cardClass}
+          inputClass={inputClass}
+          onDataChanged={() => void loadAll()}
+        />
       )}
     </div>
   );

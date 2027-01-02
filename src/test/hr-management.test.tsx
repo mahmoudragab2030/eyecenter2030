@@ -63,8 +63,8 @@ describe('Human Resources Management System (الموارد البشرية)', ()
     });
   });
 
-  it('registers all 28 HR permissions cleanly without auto-granting existing staff and mounts inside index & StaffManagement', () => {
-    expect(HR_PERMISSIONS).toHaveLength(28);
+  it('registers all 34 HR permissions cleanly without auto-granting existing staff and mounts inside index & StaffManagement', () => {
+    expect(HR_PERMISSIONS).toHaveLength(34);
     expect(SECTION_PERMISSIONS.hr).toEqual(HR_PERMISSIONS.map((p) => p.id));
     expect(SECTION_ORDER.indexOf('hr')).toBe(SECTION_ORDER.indexOf('marketing') + 1);
     for (const p of HR_PERMISSIONS) {

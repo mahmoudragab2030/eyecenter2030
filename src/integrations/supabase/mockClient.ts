@@ -12,6 +12,10 @@ import {
   SEED_PROCEDURES_CATALOG,
   SEED_SURGICAL_PRESETS,
 } from "@/barada/emrCatalogSeeds";
+import {
+  isPreviewMockBridgeEnabled,
+  pushQueueDisplayBridgeSnapshot,
+} from "@/barada/queueDisplayBridge";
 
 type Row = Record<string, unknown>;
 type QueryResult = {
@@ -592,6 +596,34 @@ const createInitialTables = (): Record<string, Row[]> => ({
   hr_payroll_items: [],
   hr_payroll_sync_events: [],
   hr_audit_logs: [],
+  hr_mobile_attendance_settings: [
+    {
+      id: 1,
+      enabled: false,
+      require_webauthn: true,
+      require_gps: true,
+      enforce_single_device: true,
+      workplace_name: "مركز برادة للعيون",
+      workplace_latitude: null,
+      workplace_longitude: null,
+      allowed_radius_meters: 100,
+      max_gps_accuracy_meters: 80,
+      location_retention_days: 90,
+      duplicate_window_seconds: 120,
+      allow_leave_requests: true,
+      allow_advance_requests: true,
+      allow_correction_requests: true,
+      updated_by_staff_id: null,
+      updated_by_name: null,
+      updated_at: new Date().toISOString(),
+    },
+  ],
+  hr_employee_devices: [],
+  hr_employee_authenticators: [],
+  hr_webauthn_challenges: [],
+  hr_mobile_attendance_events: [],
+  hr_attendance_location_logs: [],
+  hr_attendance_requests: [],
 });
 
 const GENERAL_EVALUATION_PERMS_LIST = [
@@ -1740,6 +1772,18 @@ function findMatchingRestoreRowIndex(tableName: string, existingRows: Row[], inc
       const pm = String(incoming.payroll_month || "").trim();
       return eid && pm ? existingRows.findIndex((r) => String(r.employee_id || "") === eid && String(r.payroll_month || "") === pm) : -1;
     }
+    case "hr_mobile_attendance_settings": {
+      return existingRows.findIndex((r) => Number(r.id) === 1 || r.id === incoming.id);
+    }
+    case "hr_employee_devices": {
+      const eid = String(incoming.employee_id || "").trim();
+      const dk = String(incoming.device_key || "").trim();
+      return eid && dk ? existingRows.findIndex((r) => String(r.employee_id || "") === eid && String(r.device_key || "") === dk) : -1;
+    }
+    case "hr_employee_authenticators": {
+      const cid = String(incoming.credential_id || "").trim();
+      return cid ? existingRows.findIndex((r) => String(r.credential_id || "") === cid) : -1;
+    }
     default:
       return -1;
   }
@@ -1770,13 +1814,25 @@ function emitMockRealtime(
   if (mockRealtimeListeners.size === 0 && !isQueueTable) return;
   const snapshot = Array.from(mockRealtimeListeners);
   setTimeout(() => {
-    if (isQueueTable && typeof BroadcastChannel !== "undefined") {
-      try {
-        const ch = new BroadcastChannel("barada-queue-display");
-        ch.postMessage({ table: tableName, eventType, at: Date.now() });
-        ch.close();
-      } catch {
-        // Ignore BroadcastChannel errors in restricted environments
+    if (isQueueTable) {
+      if (isPreviewMockBridgeEnabled()) {
+        pushQueueDisplayBridgeSnapshot({
+          entries: tableName === "patient_queue_entries" ? tables.patient_queue_entries : undefined,
+          settings:
+            tableName === "patient_queue_settings"
+              ? (tables.patient_queue_settings[0] || null)
+              : undefined,
+          replaceAll: tableName === "patient_queue_entries",
+        });
+      }
+      if (typeof BroadcastChannel !== "undefined") {
+        try {
+          const ch = new BroadcastChannel("barada-queue-display");
+          ch.postMessage({ table: tableName, eventType, at: Date.now() });
+          ch.close();
+        } catch {
+          // Ignore BroadcastChannel errors in restricted environments
+        }
       }
     }
     for (const listener of snapshot) {
@@ -1896,7 +1952,43 @@ function makeQueryBuilder(tableName: string) {
           checkMockPermission(uid, "accounting", "accounting_payroll_approve") ||
           checkMockPermission(uid, "accounting", "accounting_payroll_register") ||
           checkMockPermission(uid, "accounting", "accounting_payroll_pay");
-        const canSelect =
+        const linkedEmp = tables.hr_employees.find(
+          (e) => String(e.linked_user_id || "") === uid && e.is_archived !== true,
+        );
+        const myEmpId = linkedEmp ? String(linkedEmp.id) : "";
+        const canManageMobileDevices =
+          checkMockPermission(uid, "hr", "hr_manage_mobile_devices") ||
+          checkMockPermission(uid, "hr", "hr_manage_settings");
+        const canMonitorLive =
+          checkMockPermission(uid, "hr", "hr_monitor_live_attendance") ||
+          checkMockPermission(uid, "hr", "hr_view_attendance") ||
+          checkMockPermission(uid, "hr", "hr_manage_attendance");
+        const canManageLocationSettings =
+          checkMockPermission(uid, "hr", "hr_manage_location_settings") ||
+          checkMockPermission(uid, "hr", "hr_manage_settings");
+        const canManageRequests =
+          checkMockPermission(uid, "hr", "hr_manage_attendance_requests") ||
+          checkMockPermission(uid, "hr", "hr_manage_attendance") ||
+          checkMockPermission(uid, "hr", "hr_manage_advances");
+
+        const isMobileSelfServiceTable =
+          tableName === "hr_mobile_attendance_settings" ||
+          tableName === "hr_employee_devices" ||
+          tableName === "hr_employee_authenticators" ||
+          tableName === "hr_mobile_attendance_events" ||
+          tableName === "hr_attendance_location_logs" ||
+          tableName === "hr_attendance_requests";
+
+        const isSelfReadableExistingTable =
+          Boolean(myEmpId) &&
+          (tableName === "hr_employees" ||
+            tableName === "hr_attendance_records" ||
+            tableName === "hr_payroll_items" ||
+            tableName === "hr_advances" ||
+            tableName === "hr_settings" ||
+            tableName === "hr_holidays");
+
+        const hasBroadHrSelect =
           tableName === "hr_salary_structures"
             ? canViewFinancials
             : tableName === "hr_payrolls" || tableName === "hr_payroll_items" || tableName === "hr_payroll_sync_events"
@@ -1926,20 +2018,60 @@ function makeQueryBuilder(tableName: string) {
                       canViewFinancials
                     : tableName === "hr_employees"
                       ? checkMockPermission(uid, "hr", "*any*") || hasAccountingPayrollAny
-                      : checkMockPermission(uid, "hr", "*any*");
+                      : tableName === "hr_mobile_attendance_settings"
+                        ? true
+                        : tableName === "hr_employee_devices" || tableName === "hr_employee_authenticators"
+                          ? canManageMobileDevices || canMonitorLive
+                          : tableName === "hr_mobile_attendance_events"
+                            ? canMonitorLive || canManageMobileDevices
+                            : tableName === "hr_attendance_location_logs"
+                              ? canMonitorLive || canManageLocationSettings
+                              : tableName === "hr_attendance_requests"
+                                ? canManageRequests
+                                : tableName === "hr_webauthn_challenges"
+                                  ? false
+                                  : checkMockPermission(uid, "hr", "*any*");
+
+        const canSelect =
+          tableName === "hr_webauthn_challenges"
+            ? false
+            : hasBroadHrSelect ||
+              isSelfReadableExistingTable ||
+              (isMobileSelfServiceTable && Boolean(myEmpId));
+
         if (!canSelect) {
           return { data: null, error: { code: "42501", message: "ليس لديك صلاحية عرض بيانات الموارد البشرية" } };
         }
         let result = rows.filter((r) => filters.every((fn) => fn(r)));
-        if (tableName === "hr_advances" && !checkMockPermission(uid, "hr", "hr_view_advances") && !checkMockPermission(uid, "hr", "hr_manage_advances") && !checkMockPermission(uid, "hr", "hr_approve_advances") && !canViewFinancials && !hasAccountingPayrollAny) {
-          result = result.filter((r) => String(r.requested_by_user_id || "") === uid);
+
+        if (tableName === "hr_employees" && !hasBroadHrSelect && myEmpId) {
+          result = result.filter((r) => String(r.id) === myEmpId);
+        } else if (tableName === "hr_attendance_records" && !hasBroadHrSelect && myEmpId) {
+          result = result.filter((r) => String(r.employee_id) === myEmpId);
+        } else if (tableName === "hr_payroll_items" && !hasBroadHrSelect && myEmpId) {
+          result = result.filter((r) => String(r.employee_id) === myEmpId);
+        } else if (tableName === "hr_advances" && !hasBroadHrSelect && myEmpId) {
+          result = result.filter((r) => String(r.employee_id) === myEmpId);
+        } else if (
+          (tableName === "hr_employee_devices" ||
+            tableName === "hr_employee_authenticators" ||
+            tableName === "hr_mobile_attendance_events" ||
+            tableName === "hr_attendance_location_logs" ||
+            tableName === "hr_attendance_requests") &&
+          !hasBroadHrSelect
+        ) {
+          result = result.filter((r) => myEmpId && String(r.employee_id) === myEmpId);
+        }
+
+        if (tableName === "hr_advances" && hasBroadHrSelect && !checkMockPermission(uid, "hr", "hr_view_advances") && !checkMockPermission(uid, "hr", "hr_manage_advances") && !checkMockPermission(uid, "hr", "hr_approve_advances") && !canViewFinancials && !hasAccountingPayrollAny) {
+          result = result.filter((r) => String(r.requested_by_user_id || "") === uid || (Boolean(myEmpId) && String(r.employee_id) === myEmpId));
         }
         if (tableName === "hr_employees" && !canViewFinancials) {
           result = result.map((r) => ({
             ...r,
-            basic_salary: 0,
-            fixed_allowances: 0,
-            variable_allowances: 0,
+            basic_salary: myEmpId && String(r.id) === myEmpId ? r.basic_salary : 0,
+            fixed_allowances: myEmpId && String(r.id) === myEmpId ? r.fixed_allowances : 0,
+            variable_allowances: myEmpId && String(r.id) === myEmpId ? r.variable_allowances : 0,
             bank_name: null,
             bank_account_number: null,
             iban_or_wallet: null,
@@ -2349,7 +2481,26 @@ function makeQueryBuilder(tableName: string) {
             return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تعديل مفردات المرتب" } };
           }
         } else if (tableName === "hr_attendance_records") {
-          if (!checkMockPermission(uid, "hr", "hr_manage_attendance") && !checkMockPermission(uid, "hr", "hr_manage_biometric")) {
+          const linkedEmp = tables.hr_employees.find(
+            (e) => String(e.linked_user_id || "") === uid && e.is_archived !== true,
+          );
+          const mobileEnabled = tables.hr_mobile_attendance_settings[0]?.enabled === true;
+          const canStaffInsert =
+            checkMockPermission(uid, "hr", "hr_manage_attendance") ||
+            checkMockPermission(uid, "hr", "hr_manage_biometric");
+          const isOwnMobilePunch =
+            mobileEnabled &&
+            Boolean(linkedEmp) &&
+            items.every(
+              (it) =>
+                String(it.employee_id || "") === String(linkedEmp?.id) &&
+                tables.hr_employee_devices.some(
+                  (d) =>
+                    String(d.employee_id || "") === String(linkedEmp?.id) &&
+                    d.status === "approved",
+                ),
+            );
+          if (!canStaffInsert && !isOwnMobilePunch) {
             return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تسجيل الحضور والانصراف" } };
           }
           for (const item of items) {
@@ -2450,6 +2601,68 @@ function makeQueryBuilder(tableName: string) {
           if (!checkMockPermission(uid, "hr", "*any*")) {
             return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تسجيل تدقيق الموارد البشرية" } };
           }
+        } else if (tableName === "hr_mobile_attendance_settings") {
+          if (!checkMockPermission(uid, "hr", "hr_manage_location_settings") && !checkMockPermission(uid, "hr", "hr_manage_settings")) {
+            return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تعديل إعدادات الحضور بالهاتف" } };
+          }
+        } else if (tableName === "hr_employee_devices") {
+          const linkedEmp = tables.hr_employees.find((e) => String(e.linked_user_id || "") === uid && e.is_archived !== true);
+          const canManageDev = checkMockPermission(uid, "hr", "hr_manage_mobile_devices");
+          const isOwnPending =
+            Boolean(linkedEmp) &&
+            items.every(
+              (it) =>
+                String(it.employee_id || "") === String(linkedEmp?.id) &&
+                String(it.user_id || "") === uid &&
+                String(it.status || "pending") === "pending",
+            );
+          if (!canManageDev && !isOwnPending) {
+            return { data: null, error: { code: "42501", message: "لا يمكن تسجيل جهاز إلا للموظف المرتبط بالمستخدم الحالي" } };
+          }
+          for (const item of items) {
+            if (rows.some((r) => String(r.employee_id || "") === String(item.employee_id || "") && String(r.device_key || "") === String(item.device_key || ""))) {
+              return { data: null, error: { code: "23505", message: "هذا الجهاز مسجل مسبقاً لنفس الموظف" } };
+            }
+          }
+        } else if (tableName === "hr_employee_authenticators") {
+          const linkedEmp = tables.hr_employees.find((e) => String(e.linked_user_id || "") === uid && e.is_archived !== true);
+          const canManageDev = checkMockPermission(uid, "hr", "hr_manage_mobile_devices");
+          const isOwn =
+            Boolean(linkedEmp) &&
+            items.every((it) => String(it.employee_id || "") === String(linkedEmp?.id) && String(it.user_id || "") === uid);
+          if (!canManageDev && !isOwn) {
+            return { data: null, error: { code: "42501", message: "لا يمكن تسجيل مفتاح أمان إلا لحساب الموظف المرتبط بك" } };
+          }
+        } else if (tableName === "hr_mobile_attendance_events") {
+          const linkedEmp = tables.hr_employees.find((e) => String(e.linked_user_id || "") === uid && e.is_archived !== true);
+          const canMonitor = checkMockPermission(uid, "hr", "hr_monitor_live_attendance") || checkMockPermission(uid, "hr", "hr_manage_attendance");
+          const isOwn = Boolean(linkedEmp) && items.every((it) => String(it.employee_id || "") === String(linkedEmp?.id) && String(it.user_id || "") === uid);
+          if (!canMonitor && !isOwn) {
+            return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تسجيل حدث حضور بالهاتف" } };
+          }
+        } else if (tableName === "hr_attendance_location_logs") {
+          const linkedEmp = tables.hr_employees.find((e) => String(e.linked_user_id || "") === uid && e.is_archived !== true);
+          const canMonitor = checkMockPermission(uid, "hr", "hr_manage_location_settings") || checkMockPermission(uid, "hr", "hr_monitor_live_attendance");
+          const isOwn = Boolean(linkedEmp) && items.every((it) => String(it.employee_id || "") === String(linkedEmp?.id));
+          if (!canMonitor && !isOwn) {
+            return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تسجيل الموقع الجغرافي" } };
+          }
+        } else if (tableName === "hr_attendance_requests") {
+          const linkedEmp = tables.hr_employees.find((e) => String(e.linked_user_id || "") === uid && e.is_archived !== true);
+          const canManageReq = checkMockPermission(uid, "hr", "hr_manage_attendance_requests");
+          const isOwnPending =
+            Boolean(linkedEmp) &&
+            items.every(
+              (it) =>
+                String(it.employee_id || "") === String(linkedEmp?.id) &&
+                String(it.user_id || "") === uid &&
+                String(it.status || "pending") === "pending",
+            );
+          if (!canManageReq && !isOwnPending) {
+            return { data: null, error: { code: "42501", message: "لا يمكن تقديم طلب إلا لحساب الموظف المرتبط بك" } };
+          }
+        } else if (tableName === "hr_webauthn_challenges") {
+          return { data: null, error: { code: "42501", message: "permission denied" } };
         }
       }
 
@@ -2788,8 +3001,55 @@ function makeQueryBuilder(tableName: string) {
           }
           if (tableName === "hr_attendance_records") {
             const uid = getActiveMockSession()?.user?.id || "";
-            if (!uid || (!checkMockPermission(uid, "hr", "hr_manage_attendance") && !checkMockPermission(uid, "hr", "hr_manage_biometric"))) {
+            const linkedEmp = tables.hr_employees.find((e) => String(e.linked_user_id || "") === uid && e.is_archived !== true);
+            const mobileEnabled = tables.hr_mobile_attendance_settings[0]?.enabled === true;
+            const isOwnMobileCheckout =
+              mobileEnabled &&
+              Boolean(linkedEmp) &&
+              String(rows[i]?.employee_id || "") === String(linkedEmp?.id) &&
+              tables.hr_employee_devices.some(
+                (d) => String(d.employee_id || "") === String(linkedEmp?.id) && d.status === "approved",
+              );
+            if (
+              !uid ||
+              (!checkMockPermission(uid, "hr", "hr_manage_attendance") &&
+                !checkMockPermission(uid, "hr", "hr_manage_biometric") &&
+                !isOwnMobileCheckout)
+            ) {
               return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تعديل سجلات الحضور" } };
+            }
+          }
+          if (tableName === "hr_mobile_attendance_settings") {
+            const uid = getActiveMockSession()?.user?.id || "";
+            if (!uid || (!checkMockPermission(uid, "hr", "hr_manage_location_settings") && !checkMockPermission(uid, "hr", "hr_manage_settings"))) {
+              return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تعديل إعدادات الحضور بالهاتف" } };
+            }
+          }
+          if (tableName === "hr_employee_devices") {
+            const uid = getActiveMockSession()?.user?.id || "";
+            const canManageDev = Boolean(uid) && checkMockPermission(uid, "hr", "hr_manage_mobile_devices");
+            const isSelfUpdate = Boolean(uid) && String(rows[i]?.user_id || "") === uid && nextRow.status === rows[i]?.status;
+            if (!canManageDev && !isSelfUpdate) {
+              return { data: null, error: { code: "42501", message: "ليس لديك صلاحية اعتماد أو إيقاف أجهزة الموظفين" } };
+            }
+          }
+          if (tableName === "hr_employee_authenticators") {
+            const uid = getActiveMockSession()?.user?.id || "";
+            const canManageDev = Boolean(uid) && checkMockPermission(uid, "hr", "hr_manage_mobile_devices");
+            const isSelfUse = Boolean(uid) && String(rows[i]?.user_id || "") === uid && nextRow.is_active === rows[i]?.is_active;
+            if (!canManageDev && !isSelfUse) {
+              return { data: null, error: { code: "42501", message: "ليس لديك صلاحية تعديل مفاتيح أمان الموظفين" } };
+            }
+          }
+          if (tableName === "hr_mobile_attendance_events") {
+            return { data: null, error: { code: "P0001", message: "سجل محاولات الحضور بالهاتف غير قابل للتعديل" } };
+          }
+          if (tableName === "hr_attendance_requests") {
+            const uid = getActiveMockSession()?.user?.id || "";
+            const canManageReq = Boolean(uid) && (checkMockPermission(uid, "hr", "hr_manage_attendance_requests") || checkMockPermission(uid, "hr", "hr_manage_attendance") || checkMockPermission(uid, "hr", "hr_manage_advances"));
+            const isSelfCancel = Boolean(uid) && String(rows[i]?.user_id || "") === uid && rows[i]?.status === "pending" && nextRow.status === "cancelled";
+            if (!canManageReq && !isSelfCancel) {
+              return { data: null, error: { code: "42501", message: "ليس لديك صلاحية مراجعة أو تعديل طلبات الموظفين" } };
             }
           }
           if (tableName === "hr_deductions") {
@@ -2935,6 +3195,15 @@ function makeQueryBuilder(tableName: string) {
           }
           if (tableName === "hr_audit_logs") {
             return { data: null, error: { code: "P0001", message: "سجل تدقيق الموارد البشرية غير قابل للتعديل أو الحذف" } };
+          }
+          if (tableName === "hr_mobile_attendance_events") {
+            return { data: null, error: { code: "P0001", message: "سجل محاولات الحضور بالهاتف غير قابل للحذف" } };
+          }
+          if (tableName === "hr_attendance_location_logs") {
+            const uid = getActiveMockSession()?.user?.id || "";
+            if (!uid || (!checkMockPermission(uid, "hr", "hr_manage_location_settings") && !checkMockPermission(uid, "hr", "hr_manage_settings"))) {
+              return { data: null, error: { code: "42501", message: "ليس لديك صلاحية حذف سجلات الموقع الجغرافي" } };
+            }
           }
           if (tableName === "hr_deductions") {
             const uid = getActiveMockSession()?.user?.id || "";
@@ -6372,6 +6641,31 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
           persistMockTables();
           return { data: nextPayroll, error: null };
         }
+        case "hr_get_server_clock": {
+          const now = new Date();
+          const attendanceDate = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Africa/Cairo",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          }).format(now);
+          const parts = new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Africa/Cairo",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          }).formatToParts(now);
+          const h = parts.find((p) => p.type === "hour")?.value || "09";
+          const m = parts.find((p) => p.type === "minute")?.value || "00";
+          return {
+            data: {
+              server_timestamp: now.toISOString(),
+              attendance_date: attendanceDate,
+              server_hhmm: `${h}:${m}`,
+            },
+            error: null,
+          };
+        }
         case "accounting_review_payroll": {
           const uid = getActiveMockSession()?.user?.id || "";
           if (!uid) return { data: null, error: { code: "42501", message: "يجب تسجيل الدخول" } };
@@ -7133,7 +7427,18 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
           }
           const safeParams = params && typeof params === "object" ? params : {};
           const today = mockCairoTodayStr();
-          const settings = tables.patient_queue_settings[0] || {};
+          const bridgeEntries = Array.isArray(safeParams._bridge_entries)
+            ? (safeParams._bridge_entries as Row[])
+            : null;
+          const bridgeSettings =
+            safeParams._bridge_settings && typeof safeParams._bridge_settings === "object"
+              ? (safeParams._bridge_settings as Row)
+              : null;
+          const sourceEntries =
+            bridgeEntries && bridgeEntries.length > 0
+              ? bridgeEntries
+              : tables.patient_queue_entries;
+          const settings = bridgeSettings || tables.patient_queue_settings[0] || {};
           const displayEnabled = settings.display_enabled !== false;
           const showDoctor = settings.display_show_doctor !== false;
           const showRoom = settings.display_show_room !== false;
@@ -7169,7 +7474,7 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
             return 3;
           };
 
-          const todayEntries = tables.patient_queue_entries.filter(
+          const todayEntries = sourceEntries.filter(
             (q) => String(q.queue_date || "").slice(0, 10) === today,
           );
 

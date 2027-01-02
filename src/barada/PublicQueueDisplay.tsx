@@ -21,6 +21,10 @@ import {
   buildTurnAnnouncementKey,
   fetchPublicQueueDisplay,
 } from './patientQueueService';
+import {
+  checkQueueDisplayBridgeUpdatedAt,
+  isPreviewMockBridgeEnabled,
+} from './queueDisplayBridge';
 import type { PublicQueueDisplayItem, PublicQueueDisplayPayload } from './patientQueueTypes';
 
 const DEFAULT_REFRESH_SECONDS = 10;
@@ -186,6 +190,20 @@ export const PublicQueueDisplay: React.FC = () => {
     }, Math.max(5, refreshSeconds) * 1000);
     return () => window.clearInterval(id);
   }, [loadSnapshot, offset, pageSize, refreshSeconds]);
+
+  // Fast change detection against the preview/mock server bridge across partitioned tabs
+  const lastBridgeCheckRef = useRef<number>(0);
+  useEffect(() => {
+    if (!isPreviewMockBridgeEnabled()) return;
+    const id = window.setInterval(async () => {
+      const nextAt = await checkQueueDisplayBridgeUpdatedAt(lastBridgeCheckRef.current);
+      if (nextAt !== null) {
+        lastBridgeCheckRef.current = nextAt;
+        void loadSnapshot(offset, pageSize);
+      }
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [loadSnapshot, offset, pageSize]);
 
   // Auto-rotation across upcoming pages when totalUpcoming > pageSize
   useEffect(() => {
