@@ -41,7 +41,8 @@ import {
   ClipboardList, Scan, UserRound, BriefcaseMedical, Bandage, Microscope as MicroscopeIcon,
   ArrowRight, GraduationCap, Briefcase, EyeOff, LayoutList, ShieldAlert, Scale, Info, Share2,
   TrendingUp, PieChart, Users as UsersIcon, Landmark, Building2, Handshake,
-  CreditCard, Wallet, Copy, ArrowLeft, Youtube, Instagram, Video, Power
+  CreditCard, Wallet, Copy, ArrowLeft, Youtube, Instagram, Video, Power,
+  CalendarClock, FileSpreadsheet
 } from 'lucide-react';
 
 import { ContractingSelector, ContractingManager, ContractingCompany, CONTRACTING_CHANGED_EVENT } from './contracting';
@@ -63,7 +64,7 @@ import {
 } from './sidebarActivityAlerts';
 import { usePaymobEnabled, startPaymobCheckout, PaymobResultDialog, PaymobSettingsPanel } from './PaymobFeature';
 import { StaffManagement } from './StaffManagement';
-import { canAccessSection, canLookupOperationPatientDemographics, firstAccessibleSection, hasEmrPermission, hasPatientPermission, hasStaffBookingPermission, type DashboardSection } from './permissions';
+import { canAccessSection, canLookupOperationPatientDemographics, firstAccessibleSection, hasEmrPermission, hasOperationPermission, hasPatientPermission, hasStaffBookingPermission, type DashboardSection } from './permissions';
 import { AccountingHub } from './AccountingHub';
 import { PatientManagementModal } from './PatientManagementModal';
 import { StaffBookingModal, type StaffBookingSubmitPayload } from './StaffBookingModal';
@@ -82,6 +83,25 @@ import {
 } from './operationsPatientLink';
 import OverviewDashboard from './OverviewDashboard';
 import { createOperation, updateOperation, setOperationFields, deleteOperation, submitComplaint, markBookingReminderSent, mapOperationRow, mapComplaintRow, numericId, readLocalOperations, readLocalComplaints, importLocalRecords } from './clinicRecords';
+import {
+  OPERATION_TRACKING_STAGE_LABELS,
+  OPERATION_TRACKING_STAGE_ORDER,
+  computeOperationAlerts,
+  computeOperationStats,
+  exportOperationsToExcel,
+  resolveEffectiveTrackingStage,
+  type OperationAlertKind,
+  type OperationTrackingStage,
+} from './operationsRegisterHelpers';
+import {
+  OperationAuditLogModal,
+  OperationDetailsModal,
+  OperationReportsModal,
+  OperationTrackingModal,
+  OperationsAlertsPanel,
+  OperationsKpiCards,
+  TRACKING_STAGE_BADGE_CLASS,
+} from './OperationsEnhancements';
 import { OffersSection } from './OffersSection';
 import { OffersManagement } from './OffersManagement';
 import { mapOfferRow, type OfferRecord } from './offers';
@@ -174,6 +194,20 @@ interface Operation {
   dbId?: string;
   branchId?: string;
   branchName?: string;
+  trackingStage?: OperationTrackingStage;
+  statusReason?: string;
+  postponedFromDate?: string;
+  performedAt?: string;
+  completedAt?: string;
+  followupDate?: string;
+  followupNotes?: string;
+  adminNotes?: string;
+  createdByUserId?: string;
+  createdByName?: string;
+  updatedByUserId?: string;
+  updatedByName?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 const EYE_SIDE_LABELS: Record<'right' | 'left' | 'both', string> = {
@@ -3021,7 +3055,7 @@ const AdminPanel = ({
     },
   });
   const [editingServiceId, setEditingServiceId] = useState<number | null>(null);
-  const [newOp, setNewOp] = useState<Omit<Operation, 'id' | 'reminderSent' | 'status'>>({ patientId: undefined, patientName: '', patientPhone: '', patientPhone2: '', patientEmail: '', patientAge: undefined, doctorName: '', surgeryType: '', eyeSide: undefined, date: '', cost: 0, notes: '', contractingCompanyId: undefined });
+  const [newOp, setNewOp] = useState<Omit<Operation, 'id' | 'reminderSent' | 'status'>>({ patientId: undefined, patientName: '', patientPhone: '', patientPhone2: '', patientEmail: '', patientAge: undefined, doctorName: '', surgeryType: '', eyeSide: undefined, date: '', cost: 0, notes: '', contractingCompanyId: undefined, adminNotes: '', followupDate: '', followupNotes: '' });
   const [editingOpId, setEditingOpId] = useState<number | null>(null);
   const [opPatientCode, setOpPatientCode] = useState('');
   const [linkedOpPatient, setLinkedOpPatient] = useState<PatientDemographicSummary | null>(null);
@@ -3076,11 +3110,18 @@ const AdminPanel = ({
   const [opFilterDoctor, setOpFilterDoctor] = useState('');
   const [opFilterService, setOpFilterService] = useState('');
   const [opFilterStatus, setOpFilterStatus] = useState(''); 
+  const [opFilterEyeSide, setOpFilterEyeSide] = useState('');
+  const [opFilterStage, setOpFilterStage] = useState('');
   const [opFilterStart, setOpFilterStart] = useState('');
   const [opFilterEnd, setOpFilterEnd] = useState('');
   const [opFilterContracting, setOpFilterContracting] = useState(''); // Added
   const [opSearchName, setOpSearchName] = useState('');
-  const [opSearchPhone, setOpSearchPhone] = useState(''); 
+  const [opSearchPhone, setOpSearchPhone] = useState('');
+  const [opActiveAlertKind, setOpActiveAlertKind] = useState<OperationAlertKind | ''>('');
+  const [viewingOpDetails, setViewingOpDetails] = useState<Operation | null>(null);
+  const [trackingOpTarget, setTrackingOpTarget] = useState<Operation | null>(null);
+  const [auditOpTarget, setAuditOpTarget] = useState<{ operationId?: string; label?: string } | null>(null);
+  const [showOpReportsModal, setShowOpReportsModal] = useState(false);
   const [reminderFilterService, setReminderFilterService] = useState('');
   const [sentFollowupReminderIds, setSentFollowupReminderIds] = useState<string[]>([]);
   const [reportStart, setReportStart] = useState('');
@@ -3784,6 +3825,9 @@ const handlePrint = (title: string, contentHtml: string) => {
       cost: 0,
       notes: '',
       contractingCompanyId: undefined,
+      adminNotes: '',
+      followupDate: '',
+      followupNotes: '',
     });
   };
 
@@ -3996,14 +4040,28 @@ const handlePrint = (title: string, contentHtml: string) => {
     return true;
   };
 
+  const canCreateOp = hasOperationPermission(currentUser, 'operations_create');
+  const canEditOp = hasOperationPermission(currentUser, 'operations_edit');
+  const canChangeOpStatus = hasOperationPermission(currentUser, 'operations_change_status');
+  const canDeleteOp = hasOperationPermission(currentUser, 'operations_delete');
+  const canViewOpCosts = hasOperationPermission(currentUser, 'operations_view_costs');
+  const canViewOpReports = hasOperationPermission(currentUser, 'operations_view_reports');
+  const canExportOpReports = hasOperationPermission(currentUser, 'operations_export_reports');
+  const canViewOpAudit = hasOperationPermission(currentUser, 'operations_view_audit');
+  const opActor = { userId: currentUserUuid || undefined, name: currentUser?.name || 'موظف' };
+
   const handleAddOp = async () => {
+    if (!canCreateOp) {
+      alert('ليس لديك صلاحية إضافة عملية جديدة');
+      return;
+    }
     if (!validateOperationInput()) return;
     const saved = await createOperation({
       ...newOp,
       status: 'pending',
       reminderSent: false,
       ...(activeBranchForNewRecord ? { branchId: activeBranchForNewRecord.id, branchName: activeBranchForNewRecord.name } : {}),
-    });
+    }, opActor);
     if (!saved) return;
     setOperations(prev => prev.some(o => o.dbId === saved.dbId) ? prev : [...prev, saved]);
     resetOpFormState();
@@ -4012,18 +4070,26 @@ const handlePrint = (title: string, contentHtml: string) => {
 
   const handleSaveOpEdit = async () => {
     if (!editingOpId) return;
+    if (!canEditOp) {
+      alert('ليس لديك صلاحية تعديل بيانات العمليات');
+      return;
+    }
     if (!validateOperationInput()) return;
     const target = operations.find(o => o.id === editingOpId);
-    if (target?.dbId && !(await updateOperation(target.dbId, newOp))) return;
-    setOperations(prev => prev.map(o => o.id === editingOpId ? { ...o, patientId: newOp.patientId, patientName: newOp.patientName, patientPhone: newOp.patientPhone, patientPhone2: newOp.patientPhone2, patientEmail: newOp.patientEmail, patientAge: newOp.patientAge, doctorName: newOp.doctorName, surgeryType: newOp.surgeryType, eyeSide: newOp.eyeSide, date: newOp.date, cost: newOp.cost, notes: newOp.notes, contractingCompanyId: newOp.contractingCompanyId } : o));
+    if (target?.dbId && !(await updateOperation(target.dbId, newOp, opActor))) return;
+    setOperations(prev => prev.map(o => o.id === editingOpId ? { ...o, patientId: newOp.patientId, patientName: newOp.patientName, patientPhone: newOp.patientPhone, patientPhone2: newOp.patientPhone2, patientEmail: newOp.patientEmail, patientAge: newOp.patientAge, doctorName: newOp.doctorName, surgeryType: newOp.surgeryType, eyeSide: newOp.eyeSide, date: newOp.date, cost: newOp.cost, notes: newOp.notes, contractingCompanyId: newOp.contractingCompanyId, adminNotes: newOp.adminNotes, followupDate: newOp.followupDate, followupNotes: newOp.followupNotes, updatedByName: opActor.name, updatedAt: new Date().toISOString() } : o));
     resetOpFormState();
     alert('تم تحديث بيانات العملية بنجاح');
   };
 
   const handleToggleOpStatus = async (id: number, status: 'confirmed' | 'cancelled' | 'pending') => {
+    if (!canChangeOpStatus) {
+      alert('ليس لديك صلاحية تغيير حالة العملية');
+      return;
+    }
     const target = operations.find(o => o.id === id);
-    if (target?.dbId && !(await setOperationFields(target.dbId, { status }))) return;
-    setOperations(prev => prev.map(op => op.id === id ? { ...op, status } : op));
+    if (target?.dbId && !(await setOperationFields(target.dbId, { status }, opActor))) return;
+    setOperations(prev => prev.map(op => op.id === id ? { ...op, status, updatedByName: opActor.name, updatedAt: new Date().toISOString() } : op));
   };
 
   const handleStartEditOp = (op: Operation) => {
@@ -4035,6 +4101,7 @@ const handlePrint = (title: string, contentHtml: string) => {
     setOpPatientLookupError('');
 
     const cachedPatient = op.patientId ? linkedPatientsById[op.patientId] : undefined;
+    const extraFields = { adminNotes: op.adminNotes || '', followupDate: op.followupDate || '', followupNotes: op.followupNotes || '' };
     if (!op.patientId) {
       legacyUnlinkedOpSnapshotRef.current = {
         patientName: op.patientName,
@@ -4046,19 +4113,19 @@ const handlePrint = (title: string, contentHtml: string) => {
       setLinkedOpPatient(null);
       setOpPatientCode('');
       setOpPatientLookupStatus('idle');
-      setNewOp({ patientId: undefined, patientName: op.patientName, patientPhone: op.patientPhone || '', patientPhone2: op.patientPhone2 || '', patientEmail: op.patientEmail || '', patientAge: op.patientAge, doctorName: op.doctorName, surgeryType: op.surgeryType, eyeSide: op.eyeSide, date: op.date, cost: op.cost, notes: op.notes || '', contractingCompanyId: op.contractingCompanyId });
+      setNewOp({ patientId: undefined, patientName: op.patientName, patientPhone: op.patientPhone || '', patientPhone2: op.patientPhone2 || '', patientEmail: op.patientEmail || '', patientAge: op.patientAge, doctorName: op.doctorName, surgeryType: op.surgeryType, eyeSide: op.eyeSide, date: op.date, cost: op.cost, notes: op.notes || '', contractingCompanyId: op.contractingCompanyId, ...extraFields });
     } else if (cachedPatient) {
       legacyUnlinkedOpSnapshotRef.current = null;
       setLinkedOpPatient(cachedPatient);
       setOpPatientCode(cachedPatient.fileNumber || cachedPatient.mrn || '');
       setOpPatientLookupStatus('found');
-      setNewOp({ patientId: cachedPatient.id, patientName: cachedPatient.fullName, patientPhone: cachedPatient.phone, patientPhone2: cachedPatient.phone2 || '', patientEmail: cachedPatient.email || '', patientAge: cachedPatient.resolvedAge ?? op.patientAge, doctorName: op.doctorName, surgeryType: op.surgeryType, eyeSide: op.eyeSide, date: op.date, cost: op.cost, notes: op.notes || '', contractingCompanyId: op.contractingCompanyId });
+      setNewOp({ patientId: cachedPatient.id, patientName: cachedPatient.fullName, patientPhone: cachedPatient.phone, patientPhone2: cachedPatient.phone2 || '', patientEmail: cachedPatient.email || '', patientAge: cachedPatient.resolvedAge ?? op.patientAge, doctorName: op.doctorName, surgeryType: op.surgeryType, eyeSide: op.eyeSide, date: op.date, cost: op.cost, notes: op.notes || '', contractingCompanyId: op.contractingCompanyId, ...extraFields });
     } else {
       legacyUnlinkedOpSnapshotRef.current = null;
       setLinkedOpPatient(null);
       setOpPatientCode('');
       setOpPatientLookupStatus('loading');
-      setNewOp({ patientId: op.patientId, patientName: op.patientName, patientPhone: op.patientPhone || '', patientPhone2: op.patientPhone2 || '', patientEmail: op.patientEmail || '', patientAge: op.patientAge, doctorName: op.doctorName, surgeryType: op.surgeryType, eyeSide: op.eyeSide, date: op.date, cost: op.cost, notes: op.notes || '', contractingCompanyId: op.contractingCompanyId });
+      setNewOp({ patientId: op.patientId, patientName: op.patientName, patientPhone: op.patientPhone || '', patientPhone2: op.patientPhone2 || '', patientEmail: op.patientEmail || '', patientAge: op.patientAge, doctorName: op.doctorName, surgeryType: op.surgeryType, eyeSide: op.eyeSide, date: op.date, cost: op.cost, notes: op.notes || '', contractingCompanyId: op.contractingCompanyId, ...extraFields });
       if (canLookupOpPatient) {
         const seq = ++opLookupSeqRef.current;
         void getPatientsDemographicsByIds([op.patientId]).then((map) => {
@@ -4136,12 +4203,19 @@ const handlePrint = (title: string, contentHtml: string) => {
     return sortDirection === 'asc' ? comparison : -comparison; 
   });
 
+  const opAlerts = computeOperationAlerts(scopedOperations, linkedPatientsById);
+  const opAlertIdSet = opActiveAlertKind ? new Set(opAlerts[opActiveAlertKind].map(o => o.id)) : null;
+  const opSurgeryTypeOptions = Array.from(new Set(scopedOperations.map(o => o.surgeryType?.trim()).filter(Boolean) as string[])).sort((a, b) => a.localeCompare(b, 'ar'));
+
   const filteredOperations = scopedOperations.filter(op => { 
     const resolved = resolveOperationDisplayDemographics(op, linkedPatientsById);
     let matches = true; 
+    if (opAlertIdSet) matches = matches && opAlertIdSet.has(op.id);
     if (opFilterDoctor) matches = matches && op.doctorName === opFilterDoctor; 
     if (opFilterService) matches = matches && op.surgeryType === opFilterService; 
     if (opFilterStatus) matches = matches && op.status === opFilterStatus; 
+    if (opFilterEyeSide) matches = matches && op.eyeSide === opFilterEyeSide;
+    if (opFilterStage) matches = matches && resolveEffectiveTrackingStage(op) === opFilterStage;
     if (opFilterStart) matches = matches && op.date >= opFilterStart; 
     if (opFilterEnd) matches = matches && op.date <= opFilterEnd; 
     if (opFilterContracting) {
@@ -4160,15 +4234,34 @@ const handlePrint = (title: string, contentHtml: string) => {
           Boolean(resolved.patientCode && resolved.patientCode.toLowerCase().includes(q)));
     }
     if (opSearchPhone) {
+      const pq = opSearchPhone.trim();
       matches =
         matches &&
         Boolean(
-          (resolved.patientPhone && resolved.patientPhone.includes(opSearchPhone)) ||
-            (resolved.patientPhone2 && resolved.patientPhone2.includes(opSearchPhone)),
+          (resolved.patientPhone && resolved.patientPhone.includes(pq)) ||
+            (resolved.patientPhone2 && resolved.patientPhone2.includes(pq)) ||
+            (op.patientPhone && op.patientPhone.includes(pq)) ||
+            (op.patientPhone2 && op.patientPhone2.includes(pq)),
         );
     }
     return matches; 
   }).sort((a, b) => b.date.localeCompare(a.date));
+
+  const opStats = computeOperationStats(filteredOperations);
+  const hasActiveOpFilters = Boolean(opFilterDoctor || opFilterService || opFilterStatus || opFilterEyeSide || opFilterStage || opFilterStart || opFilterEnd || opFilterContracting || opSearchName || opSearchPhone || opActiveAlertKind);
+  const handleResetOpFilters = () => {
+    setOpFilterDoctor('');
+    setOpFilterService('');
+    setOpFilterStatus('');
+    setOpFilterEyeSide('');
+    setOpFilterStage('');
+    setOpFilterStart('');
+    setOpFilterEnd('');
+    setOpFilterContracting('');
+    setOpSearchName('');
+    setOpSearchPhone('');
+    setOpActiveAlertKind('');
+  };
 
   const filteredDoctorsList = scopedDoctors.filter(doc => doc.name.toLowerCase().includes(doctorSearchTerm.toLowerCase()));
 
@@ -4317,7 +4410,7 @@ const handlePrint = (title: string, contentHtml: string) => {
       {deletingUserId !== null && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد حذف المستخدم</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-1.5">هل أنت متأكد من رغبتك في حذف حساب الموظف:</p><p className="text-base font-black text-red-600">{userToDelete?.name}</p></div><div className="flex gap-3"><button onClick={() => { setUsers(prev => prev.filter(u => u.id !== deletingUserId)); setDeletingUserId(null); }} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2"><Trash size={17} /> تأكيد الحذف</button><button onClick={() => setDeletingUserId(null)} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
       {deletingPartnerId !== null && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد حذف جهة التعاقد</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-1.5">هل أنت متأكد من رغبتك في حذف:</p><p className="text-base font-black text-red-600">{partnerToDelete?.name}</p></div><div className="flex gap-3"><button onClick={confirmDeletePartner} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2"><Trash size={17} /> تأكيد الحذف</button><button onClick={() => setDeletingPartnerId(null)} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
       {deletingServiceId !== null && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد حذف الخدمة</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-1.5">هل أنت متأكد من رغبتك في حذف الخدمة:</p><p className="text-base font-black text-red-600">{serviceToDelete?.title}</p></div><div className="flex gap-3"><button onClick={async () => { try { const originalService = realtimeData.services.find((s: any) => parseInt(s.id.slice(-8), 16) === deletingServiceId); if (originalService) { const { error } = await supabase.from('services').delete().eq('id', originalService.id); if (error) throw error; } else { setServices(prev => prev.filter(s => s.id !== deletingServiceId)); } if(editingServiceId === deletingServiceId) setEditingServiceId(null); setDeletingServiceId(null); } catch (err) { console.error('Error deleting service:', err); alert('حدث خطأ أثناء حذف الخدمة'); setDeletingServiceId(null); } }} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2"><Trash size={17} /> تأكيد الحذف</button><button onClick={() => setDeletingServiceId(null)} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
-      {deletingOpIdModal !== null && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد حذف سجل العملية</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-1.5">هل أنت متأكد من رغبتك في حذف سجل العملية للمريض:</p><p className="text-base font-black text-red-600">{opToDelete?.patientName}</p><p className="text-xs text-[#718394] mt-1.5">نوع الجراحة: {opToDelete?.surgeryType}</p></div><div className="flex gap-3"><button onClick={async () => { const target = operations.find(o => o.id === deletingOpIdModal); if (target?.dbId && !(await deleteOperation(target.dbId))) return; setOperations(prev => prev.filter(o => o.id !== deletingOpIdModal)); if (editingOpId === deletingOpIdModal) setEditingOpId(null); setDeletingOpIdModal(null); }} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2"><Trash size={17} /> تأكيد الحذف</button><button onClick={() => setDeletingOpIdModal(null)} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
+      {deletingOpIdModal !== null && canDeleteOp && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد حذف سجل العملية</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-1.5">هل أنت متأكد من رغبتك في حذف سجل العملية للمريض:</p><p className="text-base font-black text-red-600">{opToDelete?.patientName}</p><p className="text-xs text-[#718394] mt-1.5">نوع الجراحة: {opToDelete?.surgeryType}</p></div><div className="flex gap-3"><button onClick={async () => { const target = operations.find(o => o.id === deletingOpIdModal); if (target?.dbId && !(await deleteOperation(target.dbId, opActor))) return; setOperations(prev => prev.filter(o => o.id !== deletingOpIdModal)); if (editingOpId === deletingOpIdModal) setEditingOpId(null); setDeletingOpIdModal(null); }} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2"><Trash size={17} /> تأكيد الحذف</button><button onClick={() => setDeletingOpIdModal(null)} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
       {deletingHeroImageId !== null && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد حذف الصورة</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-2">هل أنت متأكد من رغبتك في حذف هذه الصورة من شريط العرض؟</p><div className="rounded-xl overflow-hidden h-32 w-full mt-3 border border-[#DFEAF0]"><img src={heroImages.find(i => i.id === deletingHeroImageId)?.url} className="w-full h-full object-cover" /></div></div><div className="flex gap-3"><button onClick={confirmDeleteHeroImage} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2"><Trash size={17} /> تأكيد الحذف</button><button onClick={() => setDeletingHeroImageId(null)} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
       {clearingContactLogsModal && currentUser?.role === 'admin' && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#0B1F35]/65 backdrop-blur-xs animate-in fade-in duration-300"><div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 text-center border border-[#DFEAF0]"><div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl border border-red-200 flex items-center justify-center mx-auto mb-6"><AlertTriangle size={32} /></div><h3 className="text-xl font-black text-[#172B3A] mb-3">تأكيد مسح سجل الاتصالات والتذكيرات</h3><div className="bg-[#F5FAFC] p-5 rounded-2xl mb-6 border border-[#DFEAF0] text-right"><p className="text-xs text-[#718394] font-bold mb-1.5">هل أنت متأكد من رغبتك في مسح جميع سجلات الاتصالات والتذكيرات نهائياً؟</p><p className="text-xs text-red-600 font-bold fv-num">عدد السجلات الحالية: {contactLogs.length}</p></div><div className="flex gap-3"><button onClick={handleClearContactLogs} disabled={isClearingContactLogs} className="flex-1 bg-red-600 text-white font-black py-3.5 rounded-xl hover:bg-red-700 transition-all flex items-center justify-center gap-2 disabled:opacity-60"><Trash size={17} /> {isClearingContactLogs ? 'جاري المسح...' : 'تأكيد المسح'}</button><button onClick={() => setClearingContactLogsModal(false)} disabled={isClearingContactLogs} className="flex-1 bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-black py-3.5 rounded-xl hover:bg-white transition-all">تراجع</button></div></div></div>)}
 
@@ -5145,7 +5238,7 @@ const handlePrint = (title: string, contentHtml: string) => {
                         status: 'pending',
                         reminderSent: false,
                         ...(activeBranchForNewRecord ? { branchId: activeBranchForNewRecord.id, branchName: activeBranchForNewRecord.name } : {}),
-                      });
+                      }, opActor);
                       if (!saved) return null;
                       setOperations((prev) => (prev.some((o) => o.dbId === saved.dbId) ? prev : [...prev, saved]));
                       return saved.dbId || String(saved.id);
@@ -5297,6 +5390,9 @@ const handlePrint = (title: string, contentHtml: string) => {
                 )}
                 {activeTab === 'operations' && (
                   <div className="space-y-8 animate-in fade-in duration-300">
+                     <OperationsKpiCards stats={opStats} canViewCosts={canViewOpCosts} />
+                     <OperationsAlertsPanel alerts={opAlerts} activeAlertKind={opActiveAlertKind} onToggleAlertKind={setOpActiveAlertKind} />
+                     {(editingOpId ? canEditOp : canCreateOp) && (
                      <div className={cardClass}>
                         <h3 className="text-xl font-black text-[#172B3A] mb-6 flex items-center gap-2">{editingOpId ? <Edit2 size={22} className="text-[#087F8C]"/> : <Plus size={22} className="text-[#087F8C]"/>} {editingOpId ? 'تعديل سجل عملية' : 'تسجيل عملية جراحية جديدة'}</h3>
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -5503,12 +5599,16 @@ const handlePrint = (title: string, contentHtml: string) => {
                            </div>
 
                            <div className="md:col-span-3"><label className="text-xs font-bold text-[#718394] mb-1.5 block">ملاحظات طبية</label><textarea value={newOp.notes} onChange={e => setNewOp({...newOp, notes: e.target.value})} className={inputClass} rows={2} /></div>
+                           <div><label className="text-xs font-bold text-[#718394] mb-1.5 block">موعد متابعة ما بعد العملية (اختياري)</label><input type="date" value={newOp.followupDate || ''} onChange={e => setNewOp({...newOp, followupDate: e.target.value})} className={`${inputClass} fv-num`} /></div>
+                           <div className="md:col-span-2"><label className="text-xs font-bold text-[#718394] mb-1.5 block">ملاحظات إدارية (اختياري)</label><textarea value={newOp.adminNotes || ''} onChange={e => setNewOp({...newOp, adminNotes: e.target.value})} className={inputClass} rows={2} placeholder="ملاحظات إدارية أو تنسيق التعاقد..." /></div>
+                           <div className="md:col-span-3"><label className="text-xs font-bold text-[#718394] mb-1.5 block">ملاحظات المتابعة بعد العملية (اختياري)</label><textarea value={newOp.followupNotes || ''} onChange={e => setNewOp({...newOp, followupNotes: e.target.value})} className={inputClass} rows={2} placeholder="ملاحظات الزيارة أو المتابعة بعد العملية..." /></div>
                         </div>
                         <div className="mt-8 flex gap-3">
                            <button onClick={editingOpId ? handleSaveOpEdit : handleAddOp} className="fv-btn-primary text-white font-bold py-3 px-8 rounded-xl flex items-center gap-2 cursor-pointer">{editingOpId ? 'حفظ التعديلات' : 'تسجيل العملية'}</button>
                            {editingOpId && <button onClick={resetOpFormState} className="bg-[#F5FAFC] text-[#718394] border border-[#DFEAF0] font-bold py-3 px-8 rounded-xl hover:text-[#172B3A] cursor-pointer">إلغاء</button>}
                         </div>
                      </div>
+                     )}
                      <div className={cardClass}>
                         <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center mb-6 gap-4">
                            <h3 className="text-xl font-black text-[#172B3A]">سجل العمليات الجراحية <span className="text-[#087F8C] fv-num">({filteredOperations.length})</span></h3>
@@ -5520,6 +5620,18 @@ const handlePrint = (title: string, contentHtml: string) => {
                               <select value={opFilterDoctor} onChange={e => setOpFilterDoctor(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] outline-hidden focus:border-[#087F8C] max-w-[150px]">
                                   <option value="">كل الأطباء</option>
                                   {scopedDoctors.map(d => <option key={d.id} value={d.name}>{d.name}</option>)}
+                              </select>
+
+                              <select value={opFilterService} onChange={e => setOpFilterService(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] outline-hidden focus:border-[#087F8C] max-w-[150px]">
+                                  <option value="">كل أنواع العمليات</option>
+                                  {opSurgeryTypeOptions.map(st => <option key={st} value={st}>{st}</option>)}
+                              </select>
+
+                              <select value={opFilterEyeSide} onChange={e => setOpFilterEyeSide(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] outline-hidden focus:border-[#087F8C]">
+                                  <option value="">كل العيون</option>
+                                  <option value="right">العين اليمنى</option>
+                                  <option value="left">العين اليسرى</option>
+                                  <option value="both">العينين</option>
                               </select>
 
                               <select value={opFilterContracting} onChange={e => setOpFilterContracting(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] outline-hidden focus:border-[#087F8C]">
@@ -5535,25 +5647,87 @@ const handlePrint = (title: string, contentHtml: string) => {
                                   <option value="cancelled">ملغاة</option>
                               </select>
 
+                              <select value={opFilterStage} onChange={e => setOpFilterStage(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] outline-hidden focus:border-[#087F8C]">
+                                  <option value="">كل مراحل المتابعة</option>
+                                  {OPERATION_TRACKING_STAGE_ORDER.map(st => <option key={st} value={st}>{OPERATION_TRACKING_STAGE_LABELS[st]}</option>)}
+                              </select>
+
                               <input type="text" placeholder="بحث بالاسم أو الكود..." value={opSearchName} onChange={e => setOpSearchName(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] outline-hidden focus:border-[#087F8C] w-36" />
-                              
-                              <button onClick={() => {
-                                const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-                                handlePrint('تقرير سجل العمليات', `<table><thead><tr><th>كود المريض</th><th>المريض</th><th>الهواتف</th><th>العنوان</th><th>السن</th><th>العملية</th><th>العين</th><th>جهة التعاقد</th><th>الطبيب</th><th>التاريخ</th><th>التكلفة</th><th>الحالة</th></tr></thead><tbody>${filteredOperations.map(op => {
-                                  const resolved = resolveOperationDisplayDemographics(op, linkedPatientsById);
-                                  const company = contractingList.find(c => c.id === op.contractingCompanyId);
-                                  const ageLabel = resolved.patientAge !== undefined && resolved.patientAge !== null ? `${resolved.patientAge} سنة` : '-';
-                                  return `<tr><td>${esc(resolved.patientCode || '-')}</td><td>${esc(resolved.patientName)}</td><td>${esc(resolved.patientPhone)}${resolved.patientPhone2 ? ' / ' + esc(resolved.patientPhone2) : ''}</td><td>${esc(resolved.patientAddress || '-')}</td><td>${esc(ageLabel)}</td><td>${esc(op.surgeryType)}</td><td>${op.eyeSide ? EYE_SIDE_LABELS[op.eyeSide] : '-'}</td><td>${esc(company ? company.name : 'حساب خاص')}</td><td>${esc(op.doctorName)}</td><td>${esc(op.date)}</td><td>${esc(op.cost)}</td><td>${op.status === 'confirmed' ? 'ناجحة' : op.status === 'cancelled' ? 'ملغاة' : 'مجدولة'}</td></tr>`;
-                                }).join('')}</tbody></table>`);
-                              }} className="bg-[#F5FAFC] text-[#087F8C] border border-[#DFEAF0] p-2 rounded-xl hover:bg-[#087F8C]/10 cursor-pointer transition-colors" title="طباعة السجل"><Printer size={18}/></button>
+                              <input type="text" placeholder="بحث برقم الهاتف..." value={opSearchPhone} onChange={e => setOpSearchPhone(e.target.value)} className="bg-[#F5FAFC] border border-[#DFEAF0] rounded-xl p-2 text-xs font-bold text-[#172B3A] fv-num outline-hidden focus:border-[#087F8C] w-32" />
+
+                              {hasActiveOpFilters && (
+                                <button type="button" onClick={handleResetOpFilters} className="bg-[#F5FAFC] text-red-600 border border-red-200 px-2.5 py-2 rounded-xl hover:bg-red-50 cursor-pointer transition-colors text-xs font-bold flex items-center gap-1" title="إعادة تعيين الفلاتر">
+                                  <RotateCcw size={14} /> مسح الفلاتر
+                                </button>
+                              )}
+
+                              {canViewOpReports && (
+                                <button type="button" onClick={() => setShowOpReportsModal(true)} className="bg-[#F5FAFC] text-[#087F8C] border border-[#DFEAF0] px-2.5 py-2 rounded-xl hover:bg-[#087F8C]/10 cursor-pointer transition-colors text-xs font-bold flex items-center gap-1" title="تقارير وتحليلات العمليات">
+                                  <BarChart2 size={15} /> التقارير
+                                </button>
+                              )}
+
+                              {canViewOpAudit && (
+                                <button type="button" onClick={() => setAuditOpTarget({})} className="bg-[#F5FAFC] text-[#1769AA] border border-[#DFEAF0] px-2.5 py-2 rounded-xl hover:bg-[#1769AA]/10 cursor-pointer transition-colors text-xs font-bold flex items-center gap-1" title="سجل تدقيق وتعديلات العمليات">
+                                  <History size={15} /> التدقيق
+                                </button>
+                              )}
+
+                              {canExportOpReports && (
+                                <>
+                                  <button type="button" onClick={() => {
+                                    const headers = ['كود المريض', 'المريض', 'الهاتف', 'الهاتف 2', 'العنوان', 'السن', 'العملية', 'العين', 'جهة التعاقد', 'الطبيب', 'التاريخ', ...(canViewOpCosts ? ['التكلفة (ج.م)'] : []), 'الحالة', 'مرحلة المتابعة', 'موعد المتابعة'];
+                                    const rows = filteredOperations.map(op => {
+                                      const resolved = resolveOperationDisplayDemographics(op, linkedPatientsById);
+                                      const company = contractingList.find(c => c.id === op.contractingCompanyId);
+                                      const stage = resolveEffectiveTrackingStage(op);
+                                      return [
+                                        resolved.patientCode || '-',
+                                        resolved.patientName,
+                                        resolved.patientPhone || '-',
+                                        resolved.patientPhone2 || '-',
+                                        resolved.patientAddress || '-',
+                                        resolved.patientAge ?? '-',
+                                        op.surgeryType,
+                                        op.eyeSide ? EYE_SIDE_LABELS[op.eyeSide] : '-',
+                                        company ? company.name : 'حساب خاص',
+                                        op.doctorName,
+                                        op.date,
+                                        ...(canViewOpCosts ? [op.cost] : []),
+                                        op.status === 'confirmed' ? 'ناجحة' : op.status === 'cancelled' ? 'ملغاة' : 'مجدولة',
+                                        OPERATION_TRACKING_STAGE_LABELS[stage],
+                                        op.followupDate || '-',
+                                      ];
+                                    });
+                                    exportOperationsToExcel(`operations_register_${new Date().toISOString().slice(0, 10)}`, 'سجل العمليات الجراحية', headers, rows);
+                                  }} className="bg-emerald-50 text-emerald-700 border border-emerald-200 p-2 rounded-xl hover:bg-emerald-100 cursor-pointer transition-colors" title="تصدير Excel"><FileSpreadsheet size={18}/></button>
+                                  <button onClick={() => {
+                                    const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                                    handlePrint('تقرير سجل العمليات', `<table><thead><tr><th>كود المريض</th><th>المريض</th><th>الهواتف</th><th>العنوان</th><th>السن</th><th>العملية</th><th>العين</th><th>جهة التعاقد</th><th>الطبيب</th><th>التاريخ</th>${canViewOpCosts ? '<th>التكلفة</th>' : ''}<th>الحالة</th><th>المرحلة</th></tr></thead><tbody>${filteredOperations.map(op => {
+                                      const resolved = resolveOperationDisplayDemographics(op, linkedPatientsById);
+                                      const company = contractingList.find(c => c.id === op.contractingCompanyId);
+                                      const ageLabel = resolved.patientAge !== undefined && resolved.patientAge !== null ? `${resolved.patientAge} سنة` : '-';
+                                      const stage = resolveEffectiveTrackingStage(op);
+                                      return `<tr><td>${esc(resolved.patientCode || '-')}</td><td>${esc(resolved.patientName)}</td><td>${esc(resolved.patientPhone)}${resolved.patientPhone2 ? ' / ' + esc(resolved.patientPhone2) : ''}</td><td>${esc(resolved.patientAddress || '-')}</td><td>${esc(ageLabel)}</td><td>${esc(op.surgeryType)}</td><td>${op.eyeSide ? EYE_SIDE_LABELS[op.eyeSide] : '-'}</td><td>${esc(company ? company.name : 'حساب خاص')}</td><td>${esc(op.doctorName)}</td><td>${esc(op.date)}</td>${canViewOpCosts ? `<td>${esc(op.cost)}</td>` : ''}<td>${op.status === 'confirmed' ? 'ناجحة' : op.status === 'cancelled' ? 'ملغاة' : 'مجدولة'}</td><td>${esc(OPERATION_TRACKING_STAGE_LABELS[stage])}</td></tr>`;
+                                    }).join('')}</tbody></table>`);
+                                  }} className="bg-[#F5FAFC] text-[#087F8C] border border-[#DFEAF0] p-2 rounded-xl hover:bg-[#087F8C]/10 cursor-pointer transition-colors" title="طباعة السجل / PDF"><Printer size={18}/></button>
+                                </>
+                              )}
                            </div>
                         </div>
                         <div className="overflow-x-auto rounded-2xl border border-[#DFEAF0]">
                            <table className="w-full text-right">
-                              <thead className="bg-[#F5FAFC] text-[#718394] text-xs font-bold border-b border-[#DFEAF0]"><tr><th className="p-3.5">المريض / التعاقد</th><th className="p-3.5">العملية</th><th className="p-3.5">الطبيب</th><th className="p-3.5">التاريخ</th><th className="p-3.5">الحالة</th><th className="p-3.5 text-center">إجراءات</th></tr></thead>
+                              <thead className="bg-[#F5FAFC] text-[#718394] text-xs font-bold border-b border-[#DFEAF0]"><tr><th className="p-3.5">المريض / التعاقد</th><th className="p-3.5">العملية</th><th className="p-3.5">الطبيب</th><th className="p-3.5">التاريخ</th>{canViewOpCosts && <th className="p-3.5">التكلفة</th>}<th className="p-3.5">الحالة / المرحلة</th><th className="p-3.5 text-center">إجراءات</th></tr></thead>
                               <tbody className="divide-y divide-[#DFEAF0]/70">
-                                 {filteredOperations.map(op => {
+                                 {filteredOperations.length === 0 ? (
+                                   <tr>
+                                     <td colSpan={canViewOpCosts ? 7 : 6} className="p-10 text-center text-sm font-bold text-[#718394]">
+                                       لا توجد عمليات مطابقة للبحث أو الفلاتر الحالية.
+                                     </td>
+                                   </tr>
+                                 ) : filteredOperations.map(op => {
                                     const resolved = resolveOperationDisplayDemographics(op, linkedPatientsById);
+                                    const stage = resolveEffectiveTrackingStage(op);
                                     return (
                                     <tr key={op.id} className="hover:bg-[#F5FAFC] transition-colors">
                                        <td className="p-3.5 font-bold text-[#172B3A]">
@@ -5591,9 +5765,31 @@ const handlePrint = (title: string, contentHtml: string) => {
                                          )}
                                        </td>
                                        <td className="p-3.5 text-sm text-[#172B3A]">{op.doctorName}</td>
-                                       <td className="p-3.5 text-sm font-bold text-[#172B3A] fv-num">{op.date}</td>
-                                       <td className="p-3.5"><span className={`px-2.5 py-1 rounded-md text-[10px] font-black ${op.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80' : op.status === 'cancelled' ? 'bg-red-50 text-red-700 border border-red-200/80' : 'bg-amber-50 text-amber-700 border border-amber-200/80'}`}>{op.status === 'confirmed' ? 'تمت بنجاح' : op.status === 'cancelled' ? 'ملغاة' : 'مجدولة'}</span></td>
-                                       <td className="p-3.5 flex justify-center gap-1.5">
+                                       <td className="p-3.5 text-sm font-bold text-[#172B3A] fv-num">
+                                         <div>{op.date}</div>
+                                         {op.followupDate && (
+                                           <div className="text-[10px] font-bold text-indigo-700 mt-0.5">متابعة: {op.followupDate}</div>
+                                         )}
+                                       </td>
+                                       {canViewOpCosts && (
+                                         <td className="p-3.5 text-sm font-black text-[#172B3A] fv-num">{Math.round(op.cost || 0).toLocaleString('ar-EG')} ج.م</td>
+                                       )}
+                                       <td className="p-3.5">
+                                         <div className="flex flex-col items-start gap-1">
+                                           <span className={`px-2.5 py-1 rounded-md text-[10px] font-black ${op.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80' : op.status === 'cancelled' ? 'bg-red-50 text-red-700 border border-red-200/80' : 'bg-amber-50 text-amber-700 border border-amber-200/80'}`}>{op.status === 'confirmed' ? 'تمت بنجاح' : op.status === 'cancelled' ? 'ملغاة' : 'مجدولة'}</span>
+                                           {op.trackingStage && op.trackingStage !== op.status && (
+                                             <span className={`px-2 py-0.5 rounded-md text-[9px] font-black ${TRACKING_STAGE_BADGE_CLASS[stage]}`}>{OPERATION_TRACKING_STAGE_LABELS[stage]}</span>
+                                           )}
+                                         </div>
+                                       </td>
+                                       <td className="p-3.5 flex flex-wrap justify-center gap-1">
+                                          <button type="button" onClick={() => setViewingOpDetails(op)} className="p-2 text-[#172B3A] hover:bg-[#DFEAF0]/60 rounded-lg cursor-pointer transition-colors" title="عرض تفاصيل العملية"><Eye size={16}/></button>
+                                          {canChangeOpStatus && (
+                                            <button type="button" onClick={() => setTrackingOpTarget(op)} className="p-2 text-indigo-700 hover:bg-indigo-50 rounded-lg cursor-pointer transition-colors" title="تحديث المرحلة والمتابعة"><CalendarClock size={16}/></button>
+                                          )}
+                                          {canViewOpAudit && op.dbId && (
+                                            <button type="button" onClick={() => setAuditOpTarget({ operationId: op.dbId, label: `${resolved.patientName} — ${op.surgeryType}` })} className="p-2 text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer transition-colors" title="سجل تعديلات العملية"><History size={16}/></button>
+                                          )}
                                           {hasEmrPermission(currentUser, 'emr_view') && (
                                             <button
                                               onClick={() => {
@@ -5614,9 +5810,13 @@ const handlePrint = (title: string, contentHtml: string) => {
                                               <Stethoscope size={16} />
                                             </button>
                                           )}
-                                          <button onClick={() => handleStartEditOp(op)} className="p-2 text-[#1769AA] hover:bg-[#1769AA]/10 rounded-lg cursor-pointer transition-colors" title="تعديل"><Edit2 size={16}/></button>
-                                          <button onClick={() => handleToggleOpStatus(op.id, op.status === 'confirmed' ? 'pending' : 'confirmed')} className={`p-2 rounded-lg cursor-pointer transition-colors ${op.status === 'confirmed' ? 'text-amber-600 hover:bg-amber-50' : 'text-emerald-600 hover:bg-emerald-50'}`}>{op.status === 'confirmed' ? <RotateCcw size={16}/> : <CheckCircle size={16}/>}</button>
-                                          {currentUser.role === 'admin' && (<button onClick={() => setDeletingOpIdModal(op.id)} className="p-2 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer transition-colors" title="حذف"><Trash2 size={16}/></button>)}
+                                          {canEditOp && (
+                                            <button onClick={() => handleStartEditOp(op)} className="p-2 text-[#1769AA] hover:bg-[#1769AA]/10 rounded-lg cursor-pointer transition-colors" title="تعديل"><Edit2 size={16}/></button>
+                                          )}
+                                          {canChangeOpStatus && (
+                                            <button onClick={() => handleToggleOpStatus(op.id, op.status === 'confirmed' ? 'pending' : 'confirmed')} className={`p-2 rounded-lg cursor-pointer transition-colors ${op.status === 'confirmed' ? 'text-amber-600 hover:bg-amber-50' : 'text-emerald-600 hover:bg-emerald-50'}`} title={op.status === 'confirmed' ? 'إرجاع لمجدولة' : 'تأكيد / نجاح'}>{op.status === 'confirmed' ? <RotateCcw size={16}/> : <CheckCircle size={16}/>}</button>
+                                          )}
+                                          {canDeleteOp && (<button onClick={() => setDeletingOpIdModal(op.id)} className="p-2 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer transition-colors" title="حذف"><Trash2 size={16}/></button>)}
                                        </td>
                                     </tr>
                                     );
@@ -5625,6 +5825,73 @@ const handlePrint = (title: string, contentHtml: string) => {
                            </table>
                         </div>
                      </div>
+
+                     {viewingOpDetails && (
+                       <OperationDetailsModal
+                         operation={viewingOpDetails}
+                         linkedPatientsById={linkedPatientsById}
+                         contractingList={contractingList}
+                         canViewCosts={canViewOpCosts}
+                         canViewEmr={hasEmrPermission(currentUser, 'emr_view')}
+                         canViewAudit={canViewOpAudit}
+                         canChangeStatus={canChangeOpStatus}
+                         onClose={() => setViewingOpDetails(null)}
+                         onOpenEmr={() => {
+                           const resolved = resolveOperationDisplayDemographics(viewingOpDetails, linkedPatientsById);
+                           setEmrTargetContext({
+                             patientId: viewingOpDetails.patientId,
+                             patientPhone: resolved.patientPhone,
+                             patientName: resolved.patientName,
+                             operationId: viewingOpDetails.dbId,
+                             doctorName: viewingOpDetails.doctorName,
+                             visitDate: viewingOpDetails.date,
+                             encounterType: 'postop',
+                           });
+                           setViewingOpDetails(null);
+                           setActiveTab('emr');
+                         }}
+                         onOpenTracking={() => {
+                           setTrackingOpTarget(viewingOpDetails);
+                           setViewingOpDetails(null);
+                         }}
+                         onOpenAudit={() => {
+                           const resolved = resolveOperationDisplayDemographics(viewingOpDetails, linkedPatientsById);
+                           setAuditOpTarget({ operationId: viewingOpDetails.dbId, label: `${resolved.patientName} — ${viewingOpDetails.surgeryType}` });
+                           setViewingOpDetails(null);
+                         }}
+                       />
+                     )}
+
+                     {trackingOpTarget && (
+                       <OperationTrackingModal
+                         operation={trackingOpTarget}
+                         actor={opActor}
+                         inputClass={inputClass}
+                         onClose={() => setTrackingOpTarget(null)}
+                         onSaved={(updated) => {
+                           setOperations(prev => prev.map(o => (o.dbId && updated.dbId ? o.dbId === updated.dbId : o.id === updated.id) ? { ...o, ...updated } : o));
+                         }}
+                       />
+                     )}
+
+                     {auditOpTarget && (
+                       <OperationAuditLogModal
+                         operationId={auditOpTarget.operationId}
+                         operationLabel={auditOpTarget.label}
+                         onClose={() => setAuditOpTarget(null)}
+                       />
+                     )}
+
+                     {showOpReportsModal && (
+                       <OperationReportsModal
+                         operations={filteredOperations}
+                         contractingList={contractingList}
+                         canViewCosts={canViewOpCosts}
+                         canExport={canExportOpReports}
+                         onPrint={handlePrint}
+                         onClose={() => setShowOpReportsModal(false)}
+                       />
+                     )}
                   </div>
                 )}
                 {activeTab === 'patient-stats' && (
@@ -7400,7 +7667,7 @@ const handleNavigate = (sectionId: string) => {
         }
       } else {
         const op = operations.find(o => o.id === id);
-        if (op?.dbId) void setOperationFields(op.dbId, { reminder_sent: true });
+        if (op?.dbId) void setOperationFields(op.dbId, { reminder_sent: true }, { userId: baradaUser?.id || undefined, name: baradaUser?.name || currentUser?.name || 'موظف' });
         setOperations(prev => prev.map(o => o.id === id ? { ...o, reminderSent: true } : o));
       }
       addNotification('تم إرسال التذكير', 'تم إرسال رسالة التذكير بنجاح', 'success');

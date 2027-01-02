@@ -232,6 +232,18 @@ export const HR_PERMISSIONS: { id: string; label: string; group: string }[] = [
   { id: 'hr_manage_attendance_requests', label: 'مراجعة واعتماد طلبات الإجازات والسلف وتصحيح الحضور', group: 'الموارد البشرية (HR)' },
 ];
 
+export const OPERATION_PERMISSIONS: { id: string; label: string; group: string }[] = [
+  { id: 'operations_view', label: 'عرض سجل العمليات', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_create', label: 'إضافة عملية جراحية جديدة', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_edit', label: 'تعديل بيانات العمليات', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_change_status', label: 'تغيير حالة ومرحلة متابعة العملية', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_delete', label: 'حذف العمليات الجراحية', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_view_costs', label: 'عرض تكاليف العمليات والملخص المالي', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_view_reports', label: 'عرض تقارير وإحصائيات العمليات', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_export_reports', label: 'تصدير وطباعة تقارير العمليات (Excel / PDF)', group: 'سجل العمليات الجراحية' },
+  { id: 'operations_view_audit', label: 'عرض سجل تدقيق وتعديلات العمليات', group: 'سجل العمليات الجراحية' },
+];
+
 export const DASHBOARD_PERMISSIONS: { id: string; label: string; group?: string }[] = [
   { id: 'view_overview', label: 'نظرة عامة' },
   { id: 'manage_doctors', label: 'إدارة الأطباء' },
@@ -240,6 +252,7 @@ export const DASHBOARD_PERMISSIONS: { id: string; label: string; group?: string 
   ...STAFF_BOOKING_PERMISSIONS,
   ...QUEUE_PERMISSIONS,
   { id: 'manage_operations', label: 'إدارة سجل العمليات' },
+  ...OPERATION_PERMISSIONS,
   ...EMR_PERMISSIONS,
   { id: 'manage_reminders', label: 'إدارة التذكيرات' },
   { id: 'view_reports', label: 'إحصائيات المرضى' },
@@ -275,7 +288,7 @@ export const SECTION_PERMISSIONS: Record<DashboardSection, string[]> = {
     ...PATIENT_PERMISSIONS.map(p => p.id),
   ],
   'patient-queue': QUEUE_PERMISSIONS.map(p => p.id),
-  operations: ['manage_operations'],
+  operations: ['manage_operations', ...OPERATION_PERMISSIONS.map(p => p.id)],
   emr: EMR_PERMISSIONS.map(p => p.id),
   reminders: ['manage_reminders'],
   'patient-stats': ['view_reports'],
@@ -427,6 +440,33 @@ export function hasEmrPermission(user: PermissionUser, perm: string): boolean {
   return perms.includes(perm);
 }
 
+const LEGACY_MANAGE_OPERATIONS_IMPLIED_PERMS = new Set([
+  'operations_view',
+  'operations_create',
+  'operations_edit',
+  'operations_change_status',
+  'operations_view_costs',
+  'operations_view_reports',
+  'operations_export_reports',
+]);
+
+/**
+ * Backward-compatible granular permission check for Surgery Operations Register.
+ * Existing admins keep full access. Existing staff with `manage_operations` keep all
+ * operations capabilities they previously had (delete stays admin-only unless explicitly granted).
+ * Audit viewing honors both `operations_view_audit` and legacy `view_audit_log`.
+ */
+export function hasOperationPermission(user: PermissionUser, perm: string): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  const perms = user.permissions || [];
+  if (perms.includes(perm)) return true;
+  if (perm === 'operations_view_audit') {
+    return perms.includes('view_audit_log');
+  }
+  return perms.includes('manage_operations') && LEGACY_MANAGE_OPERATIONS_IMPLIED_PERMS.has(perm);
+}
+
 /**
  * Allows looking up minimal patient demographics (name, phone, address, age) by Patient Code
  * inside the Operations Log without granting access to clinical EMR data or patient editing.
@@ -437,6 +477,9 @@ export function canLookupOperationPatientDemographics(user: PermissionUser): boo
   const perms = user.permissions || [];
   return (
     perms.includes('manage_operations') ||
+    perms.includes('operations_view') ||
+    perms.includes('operations_create') ||
+    perms.includes('operations_edit') ||
     hasPatientPermission(user, 'patients_view') ||
     hasPatientPermission(user, 'patients_search') ||
     hasEmrPermission(user, 'emr_view')

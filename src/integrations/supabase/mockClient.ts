@@ -259,6 +259,7 @@ const createInitialTables = (): Record<string, Row[]> => ({
   app_settings: [],
   bookings: [],
   operations: [],
+  operation_audit_logs: [],
   payments: [],
   payment_notifications: [],
   app_notifications: [],
